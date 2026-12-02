@@ -301,6 +301,19 @@ top-k 由 memory id 决定。在这种库上森林必然退化成按 id 取点�
 质量验证要用带语义的 provider（`CallableEmbedding`）构造“与 query 无关但与锚点同会话”的样本，
 观察 `edges>0 / components<items / via_anchor` 是否成立。
 
+**D11.8 · 语义库上的对照测量仍未通过，森林的优势尚未成立（2026-12-02 测得）。**
+按 D11.7 的要求做了语义库测量（`tools/measure_forest_semantics.py`，8 个独立库，
+详见 `docs/FOREST-SEMANTIC-MEASUREMENT.md`），结果是 **8/8 个库都不满足结构判据**，
+`via_anchor` 恒为 0。原因不是接线，而是效用标定的量纲：种子 `p_i≈0.89`、被结构找到的
+节点 `p_i≈0.095`、单条边增益 `B_e=κ−λ·c_e≈0.058`。**同基数下**把一个种子换成一个桥接
+节点净变化 `−0.738`，所以只要 `k` 真正生效，森林在数学上必然选择纯种子集合。
+
+因此：**不得对外宣称森林优于 top-K**，`SearchOptions.forest=True` 目前只能表述为
+“已接线的默认路径”，不是“已验证更优的默认路径”。要取得证据需先重做 `p_i` 的标定量纲
+（让“结构找到”与“弱种子”同量级），再重跑该工具；判据仍是 `via_anchor>0` 且
+`components<returned`。另外 `k` 需收口为最终节点数上限——目前目标值随节点数单调上升，
+`trimmed_by_budget` 实际在替求解器做选择。
+
 ---
 
 ## 5. 性能实测
