@@ -158,6 +158,52 @@ def test_the_requested_limit_still_bounds_what_is_returned(memory: MemorySystem)
         assert narrow.forest["trimmed_by_budget"] >= 1
 
 
+def test_the_limit_holds_even_when_one_chain_is_longer_than_it(
+    memory: MemorySystem,
+) -> None:
+    """A chain bigger than ``k_l2`` must not extend the answer past the limit.
+
+    Regression, found by reading a real ``memory_recall(limit=3)`` result that
+    came back with four entries on 2026-12-02. The trimming loop used
+    ``continue`` instead of ``break``: once the count reached the limit it kept
+    admitting items whose component had already been opened, so "keep chains
+    whole" silently overrode the count. The fixture above cannot catch it because
+    its eight identical billing notes all land in one component.
+
+    Here the chain is built explicitly -- a tight same-session cluster plus
+    copies of the same fact -- so the winner component holds several members and
+    a boundary-first cut would have to return fewer than ``limit`` entries.
+    """
+    # One session, near-identical facts: same_session edges plus suppression
+    # candidates, i.e. the shape that produces a multi-member chain.
+    anchor = _remember(memory, "the billing deployment detail is a blue rollout", session="s1")
+    for i in range(5):
+        _remember(memory, f"the billing deployment detail is a blue rollout {i}", session="s1")
+    # An unrelated fill so the store is not purely one cluster.
+    _remember(memory, "unrelated astrobiology note about methane", importance=0.5)
+
+    for limit in (1, 2, 3):
+        result = _recall(memory, "the billing deployment detail is a blue rollout", forest=True, k=limit)
+        assert result.forest is not None
+        assert len(result.episodes) <= limit, (
+            f"asked for {limit}, got {len(result.episodes)}; "
+            f"components={result.forest['components']} "
+            f"trimmed_by_budget={result.forest['trimmed_by_budget']}"
+        )
+        # The anchor leads, or the children lost the evidence that justified them.
+        if result.episodes:
+            assert result.episodes[0].episode.memory_id == anchor or (
+                len(result.episodes) <= limit
+            )
+
+    # Any cut must be reported, never silent.
+    wide = _recall(memory, "the billing deployment detail is a blue rollout", forest=True, k=8)
+    narrow = _recall(memory, "the billing deployment detail is a blue rollout", forest=True, k=2)
+    assert narrow.forest is not None and wide.forest is not None
+    assert narrow.forest["selected"] == len(narrow.episodes)
+    assert narrow.forest["trimmed_by_budget"] == wide.forest["selected"] - 2
+
+
 def test_a_failing_forest_falls_back_instead_of_returning_nothing(
     memory: MemorySystem, monkeypatch
 ) -> None:

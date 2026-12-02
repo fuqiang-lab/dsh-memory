@@ -441,24 +441,34 @@ class Retriever:
         # default, ``memory_search(limit=3)`` returned 4 because ``k_l2`` only ever
         # reached the legacy path.
         #
-        # Trimming follows serialization order and keeps chains whole where it
-        # can: items arrive grouped by component with each anchor before its
-        # children, so cutting a prefix drops the last chains rather than orphans
-        # a child from the anchor that justified it.
+        # Trimming follows serialization order and cuts at a *chain boundary*
+        # where it can: items arrive grouped by component with each anchor before
+        # its children, so a cut between components drops whole chains rather
+        # than orphaning a child from the anchor that justified it.
+        #
+        # The cap itself is hard. An earlier version kept admitting items past
+        # ``limit`` when their component had already been opened, "so a chain
+        # stays whole" -- which let a multi-member chain push the returned count
+        # over the caller's limit (``limit=3`` yielded 4), exactly the contract
+        # violation this cap exists to prevent. One entry of a chain is still
+        # evidence; an over-long answer is a broken promise, so the boundary is
+        # preferred and never bought with count.
         limit = max(1, min(options.k_l2, fcfg.reader_max_items))
         items = ordered.items
         if len(items) > limit:
-            kept_components: set[int] = set()
-            trimmed_items = []
-            for item in items:
-                # A chain may finish past the cut only if its anchor already
-                # made it in; otherwise stop before opening a new one.
-                if len(trimmed_items) >= limit and item.component not in kept_components:
-                    continue
-                trimmed_items.append(item)
-                kept_components.add(item.component)
-            report_note = len(items) - len(trimmed_items)
-            items = trimmed_items
+            # Prefer to stop where the next item would open a new chain: the last
+            # kept chain is then complete. Fall back to a plain prefix when the
+            # chains are coarser than the limit (a single chain longer than
+            # ``limit`` cannot be honoured boundary-first without returning
+            # nothing).
+            boundary = len(items)
+            for index in range(1, min(limit, len(items) - 1) + 1):
+                if items[index].component != items[index - 1].component:
+                    boundary = index
+                    break
+            keep = min(limit, boundary) if boundary <= limit else limit
+            report_note = len(items) - keep
+            items = items[:keep]
         else:
             report_note = 0
 
