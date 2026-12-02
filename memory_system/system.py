@@ -28,6 +28,7 @@ from .embedding import EmbeddingProvider, ProbeResult, build_checked_provider, b
 from .errors import MemoryError, NotFoundError, ValidationError
 from .l2 import Episode, EpisodeHit, EpisodicMemory
 from .l3 import Edge, EdgeDecision, Entity, FactInput, SemanticMemory
+from .links import EpisodeLinker
 from .l4 import SkillDefinition
 from .maintenance import Maintenance, TaskReport
 from .retrieval import Retriever, SearchOptions, SearchResult
@@ -107,12 +108,13 @@ class MemorySystem:
 
         self.anchors = AnchorRegistry(self.store)
         self.l2 = EpisodicMemory(self.store, self.config, self.embeddings, embedding_cache=self.embeddings)
+        self.links = EpisodeLinker(self.store)
         self.l3 = SemanticMemory(
             self.store, self.config, self.embeddings, embedding_cache=self.embeddings, episodic=self.l2
         )
         self.retriever = Retriever(
             self.store, self.config, self.embeddings, episodic=self.l2, semantic=self.l3,
-            embedding_cache=self.embeddings,
+            embedding_cache=self.embeddings, links=self.links,
         )
         self.maintenance = Maintenance(
             self.store,
@@ -353,6 +355,20 @@ class MemorySystem:
                         "conflict": decision.conflict,
                     }
                 )
+            # Structural links go last, inside the same transaction: a memory with no
+            # fact triple would otherwise stay isolated forever, which is how 86%
+            # of a 1210-memory store ended up with no structure at all.
+            #
+            # The count is deliberately *not* added to the return value: ``remember``'s
+            # shape is a pinned contract (test_bridge.py::test_remember_report_is_opt_in
+            # asserts it stays ``{memory_id, anchor_id, facts}``), and no caller needs
+            # the number. Use ``links.stats()`` to observe it.
+            self.links.link_after_write(
+                project_id=project_id,
+                memory_id=episode.memory_id,
+                session_key=session_key,
+                created_at=episode.created_at,
+            )
         if report is not None:
             # An existing row was reused when the write did not create a new
             # id — either the pre-check or ``l2.add``'s own dedup found it.

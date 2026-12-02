@@ -103,6 +103,38 @@ CREATE VIRTUAL TABLE IF NOT EXISTS l2_fts USING fts5(
     tokenize = 'unicode61'
 );
 
+-- ─── L2 episode links: the "schema edges" of GraphMemix §3.3 ────────────────
+-- Facts in ``l3_edges`` connect *entities*, and a memory only enters that graph
+-- when the model supplied a fact triple. That left 86% of the live store with
+-- no structure at all, which is what made a query-aware evidence forest
+-- impossible (measured: 0 questions needing more than one memory). These links
+-- are the missing half: **memory-to-memory** structure derived from what the
+-- store already knows -- same session, adjacent write -- never from inference.
+--
+-- Deliberately not in ``l3_edges``: that table's rows are claims with truth
+-- conditions, confidence and conflict policy. "These two memories came from the
+-- same session" is not a claim about the world, so folding it in would let it
+-- compete with real facts during recall.
+--
+-- ``CREATE TABLE IF NOT EXISTS`` makes this additive, which is why
+-- ``SCHEMA_VERSION`` does *not* move: an old store gains the empty table on
+-- open and keeps every row (the version check rejects mismatches outright).
+CREATE TABLE IF NOT EXISTS l2_links (
+    link_id     TEXT PRIMARY KEY,
+    project_id  TEXT NOT NULL,
+    src_id      TEXT NOT NULL,
+    dst_id      TEXT NOT NULL,
+    kind        TEXT NOT NULL,          -- same_session | consecutive
+    weight      REAL NOT NULL DEFAULT 1.0,
+    created_at  TEXT NOT NULL
+);
+-- One row per unordered pair: the link is undirected, and a unique index on the
+-- *ordered* pair would store every edge twice and let the two copies disagree.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_l2_links_pair ON l2_links(src_id, dst_id);
+CREATE INDEX IF NOT EXISTS idx_l2_links_src ON l2_links(src_id);
+CREATE INDEX IF NOT EXISTS idx_l2_links_dst ON l2_links(dst_id);
+CREATE INDEX IF NOT EXISTS idx_l2_links_project ON l2_links(project_id);
+
 -- ─── L3 semantic memory ─────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS l3_entities (
     ord         INTEGER PRIMARY KEY AUTOINCREMENT,

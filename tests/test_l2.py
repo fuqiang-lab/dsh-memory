@@ -13,9 +13,13 @@ def test_ebbinghaus_curve_matches_formula(memory: MemorySystem, project: str):
     episode = memory.l2.add(project_id=project, summary="A moderately important event", importance=0.9)
     now = utcnow()
     retention = memory.l2.compute(episode, now + dt.timedelta(hours=24))
-    # S = 24h * 0.9 * (1 + 0.5*ln 1) = 21.6h; R(24h) = exp(-24/21.6)
-    assert retention.stability_hours == pytest_approx(21.6)
-    assert retention.retention == pytest_approx(math.exp(-24 / 21.6))
+    # S = base_stability_hours * 0.9 * (1 + 0.5*ln 1) = 0.9 * base. Read from the
+    # config rather than hardcoding a number: the default is a setting now, and a
+    # literal here would silently pin the test to whatever it was on the day it
+    # was written.
+    base = memory.config.l2.base_stability_hours
+    assert retention.stability_hours == pytest_approx(0.9 * base)
+    assert retention.retention == pytest_approx(math.exp(-24 / (0.9 * base)))
 
 
 def test_access_reinforcement_extends_stability(memory: MemorySystem, project: str):
@@ -29,9 +33,15 @@ def test_access_reinforcement_extends_stability(memory: MemorySystem, project: s
 def test_state_transitions_are_monotone_and_never_delete(memory: MemorySystem, project: str):
     episode = memory.l2.add(project_id=project, summary="Will fade away", importance=0.2)
     now = utcnow()
+    # The age at which an archived state is certain is a function of the decay
+    # constant, so it is derived here instead of hardcoded: S = base * 0.2, and
+    # R < dormant_threshold needs t > -S * ln(dormant_threshold).
+    base = memory.config.l2.base_stability_hours
+    stability = base * 0.2
+    fade_hours = -stability * math.log(memory.config.l2.dormant_threshold) + 1
     states = [
         memory.l2.compute(episode, now + dt.timedelta(hours=h)).state
-        for h in (0, 24, 200)
+        for h in (0, 24, fade_hours)
     ]
     assert states[0] == "active"
     assert states[-1] == "archived"
@@ -191,10 +201,31 @@ def test_search_is_project_scoped(memory: MemorySystem, project: str):
     assert hits[0].episode.project_id == project
 
 
+def _age_for_state(memory: MemorySystem, importance: float, state: str) -> float:
+    """Hours of silence that put an episode of ``importance`` in ``state``.
+
+    Derived, not hardcoded: the decay constant is a user setting, so a literal
+    here would assert yesterday's default rather than the model. The midpoint
+    between the two thresholds is used so rounding cannot land on a boundary.
+    """
+    thresholds = {
+        "active": memory.config.l2.active_threshold,
+        "dormant": memory.config.l2.dormant_threshold,
+    }
+    stability = memory.config.l2.base_stability_hours * importance
+    if state == "dormant":
+        # Between dormant_threshold and active_threshold: pick the geometric
+        # midpoint so it is clearly inside the band.
+        return -stability * math.log(math.sqrt(thresholds["dormant"] * thresholds["active"]))
+    if state == "archived":
+        return -stability * math.log(thresholds["dormant"]) + 1
+    return 0.0
+
+
 def test_dormant_hidden_by_default(memory: MemorySystem, project: str):
-    # S = 24h * 0.4 = 9.6h; R(24h) = 0.082 -> dormant (0.05 <= R < 0.30).
     episode = memory.l2.add(project_id=project, summary="sqlite vector index decision", importance=0.4)
-    old = to_iso(utcnow() - dt.timedelta(hours=24))
+    age = _age_for_state(memory, 0.4, "dormant")
+    old = to_iso(utcnow() - dt.timedelta(hours=age))
     memory.store.execute("UPDATE l2_episodes SET last_access = ?, created_at = ? WHERE memory_id = ?",
                          (old, old, episode.memory_id))
     assert memory.l2.compute(memory.l2.get(episode.memory_id)).state == "dormant"
@@ -206,7 +237,8 @@ def test_dormant_hidden_by_default(memory: MemorySystem, project: str):
 
 def test_archived_needs_explicit_opt_in(memory: MemorySystem, project: str):
     episode = memory.l2.add(project_id=project, summary="ancient migration note", importance=0.4)
-    old = to_iso(utcnow() - dt.timedelta(hours=500))
+    age = _age_for_state(memory, 0.4, "archived")
+    old = to_iso(utcnow() - dt.timedelta(hours=age))
     memory.store.execute("UPDATE l2_episodes SET last_access = ?, created_at = ? WHERE memory_id = ?",
                          (old, old, episode.memory_id))
     assert memory.l2.compute(memory.l2.get(episode.memory_id)).state == "archived"

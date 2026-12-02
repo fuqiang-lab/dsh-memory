@@ -37,13 +37,24 @@ from typing import Any, Callable, Iterable, Literal, Sequence
 
 from .config import MemoryConfig
 from .embedding import EmbeddingProvider
+from .forest import LINK_ROLE, Candidate, Relation, select
 from .l2 import EpisodeHit, EpisodicMemory
 from .l3 import Edge, Entity, SemanticMemory
+from .links import EpisodeLinker
 from .storage import Store, json_loads
 from .text import estimate_tokens, fts_match_expression, keywords
 
 Mode = Literal["auto", "fast"]
 QueryKind = Literal["point", "relational", "global", "temporal"]
+
+#: Candidate-pool multiplier for the forest selector (see ``SearchOptions``).
+FOREST_POOL = 4
+#: Cost of opening an independent evidence chain, and the price of one unit of
+#: relation uncertainty. The paper's exact-refinement values (§4.1). Both are
+#: scores on the same scale as L2's ``similarity × retention``, which is why they
+#: live in the same units and can be compared directly.
+FOREST_KAPPA = 0.12
+FOREST_LAMBDA = 0.1
 
 CJK_RELATIONAL = ("的关系", "什么关系", "之间", "影响", "导致", "依赖", "关联", "为什么", "如何影响")
 EN_RELATIONAL = ("relationship", "related", "connect", "why does", "leads to", "causes", "depends on", "between")
@@ -80,6 +91,13 @@ class SearchOptions:
     as_of: str | None = None
     token_budget: int = 2000
     explain: bool = False
+    # Query-aware evidence forest (GraphMemix §3.5). Off by default: it changes
+    # *which* memories come back, and that decision belongs to an explicit opt-in
+    # until the measurement shows it beats point-wise selection.
+    forest: bool = False
+    # How many candidates per requested slot the forest may choose from. The
+    # pool has to exceed k or the selector can only reorder, never recover.
+    forest_pool: int = 4
 
 
 @dataclass(slots=True)
@@ -126,6 +144,10 @@ class SearchResult:
     # ``degraded`` so a caller watching that field still sees real failures.
     trimmed: bool = False
     tokens_estimated: int = 0
+    # Present only when ``SearchOptions.forest`` selected the L2 half; reports
+    # what the selector chose (nodes, trusted edges, component count) so a caller
+    # can tell "found more" from "reordered the same".
+    forest: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -140,6 +162,7 @@ class SearchResult:
             "timings_ms": self.timings_ms,
             "degraded": self.degraded,
             "trimmed": self.trimmed,
+            "forest": self.forest,
         }
 
     @property
@@ -193,6 +216,7 @@ class Retriever:
         episodic: EpisodicMemory,
         semantic: SemanticMemory,
         embedding_cache: Any | None = None,
+        links: EpisodeLinker | None = None,
     ) -> None:
         self.store = store
         self.config = config
@@ -200,6 +224,7 @@ class Retriever:
         self.embeddings = embeddings
         self.episodic = episodic
         self.semantic = semantic
+        self.links = links
         self._cache = embedding_cache
         self._tokenizer = config.lexical.tokenizer
         self._adjacency_cache: tuple[tuple, str, dict[str, list[Edge]]] | None = None
@@ -225,7 +250,10 @@ class Retriever:
             result.episodes = self.episodic.search(
                 query,
                 project_ids=project_ids,
-                k=options.k_l2,
+                # The forest needs a *pool* to choose from, not the final cut: a
+                # selector handed exactly k candidates can only reorder them. The
+                # extra candidates cost one kNN with a larger k, no extra query.
+                k=max(options.k_l2, FOREST_POOL * options.k_l2) if options.forest else options.k_l2,
                 include_dormant=options.include_dormant,
                 until=options.as_of,
             )
@@ -233,6 +261,17 @@ class Retriever:
             result.degraded = f"l2_search_failed: {type(exc).__name__}: {exc}"
             result.episodes = []
         result.timings_ms["l2"] = round((time.perf_counter() - t0) * 1000, 2)
+
+        if options.forest and result.episodes:
+            t0 = time.perf_counter()
+            try:
+                self._apply_forest(result, options)
+            except Exception as exc:  # noqa: BLE001 - selection is an enhancement
+                # A forest that fails must not cost the caller its recall: the
+                # point-wise list is already correct, just shorter-sighted.
+                result.degraded = f"forest_failed: {type(exc).__name__}: {exc}"
+                result.episodes = result.episodes[: options.k_l2]
+            result.timings_ms["forest"] = round((time.perf_counter() - t0) * 1000, 2)
 
         # 2. L3 fast path
         t0 = time.perf_counter()
@@ -261,6 +300,69 @@ class Retriever:
         self._apply_budget(result, options.token_budget)
         result.timings_ms["total"] = round((time.perf_counter() - started) * 1000, 2)
         return result
+
+    # ══ forest selection ════════════════════════════════════════════════
+    def _apply_forest(self, result: SearchResult, options: SearchOptions) -> None:
+        """Re-select the L2 half as an evidence forest instead of a ranked list.
+
+        Node utility ``p_i`` is the score L2 already computed
+        (``similarity × (0.2 + 0.8 × retention)``), so no model call and no extra
+        scoring pass is involved. Relations come from ``l2_links`` -- typed
+        structural facts ("same session", "written next door"), which stand in
+        for the paper's LLM Evidence-Chain Verifier because they state the same
+        kind of thing from data we already recorded.
+
+        The pool is deliberately larger than ``k``: a selector handed exactly the
+        final ``k`` could only reorder them, and the whole point is recovering a
+        memory that point-wise ranking pushed out.
+        """
+        episodes = result.episodes
+        if not episodes:
+            return
+        candidates = [Candidate(h.episode.memory_id, h.score) for h in episodes]
+        scored_ids = [c.id for c in candidates]
+
+        linker = self.links
+        relations: list[Relation] = []
+        if linker is not None:
+            adjacency = linker.neighbours(scored_ids)
+            seen: set[tuple[str, str]] = set()
+            for memory_id, links in adjacency.items():
+                for link in links:
+                    other = link.dst_id if link.src_id == memory_id else link.src_id
+                    if other not in scored_ids:
+                        continue  # only relations inside the pool can be used
+                    role = LINK_ROLE.get(link.kind)
+                    if role is None:
+                        continue
+                    key = (memory_id, other) if memory_id <= other else (other, memory_id)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    relations.append(Relation(a=memory_id, b=other, role=role, weight=link.weight))
+
+        selection = select(
+            candidates,
+            relations,
+            k=options.k_l2,
+            kappa=FOREST_KAPPA,
+            lam=FOREST_LAMBDA,
+        )
+        if not selection.nodes:
+            result.episodes = episodes[: options.k_l2]
+            return
+
+        order = {memory_id: i for i, memory_id in enumerate(selection.nodes)}
+        by_id = {h.episode.memory_id: h for h in episodes}
+        # Serialize as the paper does (§A.5): highest-utility memory of each
+        # component first, then its neighbours, so a reader sees the anchor before
+        # the context recovered through it.
+        picked = [by_id[m] for m in selection.nodes if m in by_id]
+        picked.sort(key=lambda h: order.get(h.episode.memory_id, 0))
+        for i, hit in enumerate(picked):
+            hit.rank = i + 1
+        result.episodes = picked
+        result.forest = selection.to_dict()
 
     # ══ fast path ══════════════════════════════════════════════════════
     def _fast_path(
