@@ -23,7 +23,6 @@ from typing import Any, Iterable, Literal, Sequence
 
 from .anchors import Anchor, AnchorRegistry
 from .cache import EmbeddingCache
-from .communities import CommunityIndex
 from .config import L2Config, L3Config, L4Config, MemoryConfig
 from .embedding import EmbeddingProvider, ProbeResult, build_checked_provider, build_provider
 from .errors import MemoryError, NotFoundError, ValidationError
@@ -118,9 +117,6 @@ class MemorySystem:
             self.store, self.config, self.embeddings, episodic=self.l2, semantic=self.l3,
             embedding_cache=self.embeddings,
         )
-        self.communities = CommunityIndex(
-            self.store, self.l3, min_size=self.config.l3.community_min_size, episodic=self.l2
-        )
         self.skills = SkillRegistry(
             self.store, self.config.l4, self.embeddings, embedding_cache=self.embeddings
         )
@@ -139,7 +135,6 @@ class MemorySystem:
             semantic=self.l3,
             registry=self.skills,
             trajectories=self.trajectories,
-            communities=self.communities,
             archive=self.archive,
             promotions=self.promotions,
         )

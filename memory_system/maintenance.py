@@ -8,7 +8,6 @@ Tasks and their cadence (``MaintenanceConfig``):
 
 * ``decay``          — recompute L2 retention states
 * ``consolidate``    — mine trajectories into candidate skills
-* ``communities``    — refresh L3 community summaries
 * ``archive_scan``   — retire long-unused skills into the backup archive
 * ``promotions``     — book at most N promotion recommendations per day
 
@@ -23,7 +22,6 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .communities import CommunityIndex
 from .config import MaintenanceConfig, MemoryConfig
 from .governance import PromotionService, SkillArchive
 from .l2 import EpisodicMemory
@@ -61,7 +59,6 @@ class Maintenance:
         semantic: SemanticMemory,
         registry: SkillRegistry,
         trajectories: TrajectoryStore,
-        communities: CommunityIndex,
         archive: SkillArchive,
         promotions: PromotionService,
     ) -> None:
@@ -72,7 +69,6 @@ class Maintenance:
         self.semantic = semantic
         self.registry = registry
         self.trajectories = trajectories
-        self.communities = communities
         self.archive = archive
         self.promotions = promotions
 
@@ -92,7 +88,6 @@ class Maintenance:
         schedule = {
             "decay": self.cfg.decay_interval_s,
             "consolidate": self.cfg.consolidation_interval_s,
-            "communities": self.cfg.community_interval_s,
             "archive_scan": self.cfg.archive_scan_interval_s,
             "promotions": self.cfg.promotion_scan_interval_s,
         }
@@ -111,7 +106,6 @@ class Maintenance:
         handlers: dict[str, Callable[..., dict[str, Any]]] = {
             "decay": self._decay,
             "consolidate": lambda **kw: self._consolidate(project_ids=project_ids),
-            "communities": lambda **kw: self._communities(project_ids=project_ids),
             "archive_scan": lambda **kw: self._archive_scan(project_ids=project_ids),
             "promotions": lambda **kw: self._promotions(),
         }
@@ -172,14 +166,6 @@ class Maintenance:
         created = [d for d in drafted if d.get("skill_id")]
         return {"projects": len(projects), "drafted": len(created), "results": drafted[:20]}
 
-    def _communities(self, *, project_ids: list[str] | None) -> dict[str, Any]:
-        projects = project_ids or [
-            r["project_id"] for r in self.store.query("SELECT DISTINCT project_id FROM l3_entities")
-        ]
-        rebuilt = {}
-        for project_id in projects:
-            rebuilt[project_id] = len(self.communities.rebuild(project_id))
-        return {"projects": len(projects), "communities": rebuilt}
 
     def _archive_scan(self, *, project_ids: list[str] | None) -> dict[str, Any]:
         """Retire skills that have gone unused past the window (design §6.3)."""
@@ -238,6 +224,6 @@ class Maintenance:
             "due": self.due(),
             "last_run": {
                 name: self._last_run(name)
-                for name in ("decay", "consolidate", "communities", "archive_scan", "promotions")
+                for name in ("decay", "consolidate", "archive_scan", "promotions")
             },
         }

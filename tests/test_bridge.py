@@ -595,7 +595,6 @@ def test_maintenance_run_runs_every_task_then_respects_the_cadence(capture_home)
     assert {report["name"] for report in forced["reports"]} == {
         "decay",
         "consolidate",
-        "communities",
         "archive_scan",
         "promotions",
     }

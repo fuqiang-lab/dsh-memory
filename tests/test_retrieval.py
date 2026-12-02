@@ -1,4 +1,10 @@
-"""L3 retrieval: routing, fast/deep paths, fusion, communities."""
+"""L3 retrieval: routing, the fact fast path, and RRF fusion.
+
+The deep path (Personalized PageRank, community summaries, iterative rewrites)
+was removed: no real call ever reached it, and the live graph is too sparse
+(``avg_degree ~1``) for multi-hop expansion to help. These tests cover what
+remains — L2 recall, the L3 fact fast path, fusion and the budgets around them.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +13,6 @@ import json
 import pytest
 
 from memory_system import FactInput, MemorySystem, SearchOptions
-from memory_system.communities import CommunityIndex
 from memory_system.retrieval import rrf_fuse, route_query
 
 
@@ -25,73 +30,72 @@ def build_graph(memory: MemorySystem, project: str) -> None:
         memory.l3.add_fact(project, FactInput(head=head, relation=relation, tail=tail, confidence=0.8))
 
 
-def test_auto_mode_never_injects_deep_facts(memory: MemorySystem, project: str):
-    """PPR ranks the whole graph, so its facts are only an answer on request.
-
-    ``auto`` used to auto-promote a query to the deep path whenever the fast
-    path returned fewer than three facts (``fast_path_thin``) and then let the
-    PPR hits into the fused answer as if they matched the question. A vague
-    query -- the exact case where the fast path is thin -- then got a confident
-    looking fact chosen by graph centrality instead of by relevance.
-    """
-    build_graph(memory, project)
-    # A relational marker routes to the deep path on its own, without an
-    # explicit ``mode``: that is the case that used to leak PPR facts.
-    query = "billing-service 和 postgres 的关系"
-    auto = memory.recall(query, project_id=project, mode="auto")
-    assert auto.route.use_deep is True  # the router asked for deep ...
-    assert auto.route.explicit is False  # ... but the caller did not
-    deep_sources = {"ppr", "rewrite"}
-    leaked = [f for f in auto.facts if f.source in deep_sources or set(f.path) & deep_sources]
-    assert leaked == [], f"deep-path facts leaked into an auto answer: {leaked}"
+def edge_names(result) -> set[str]:
+    return {f"{f.head.name} {f.edge.relation} {f.tail.name}" for f in result.facts}
 
 
-def test_thin_fast_path_stays_thin_in_auto_mode(memory: MemorySystem, project: str):
-    """The thin trigger still runs the deep stage, it just keeps it out of facts."""
-    build_graph(memory, project)
-    CommunityIndex(memory.store, memory.l3, min_size=2).rebuild(project)
-    query = "billing-service 和 postgres 的关系"
-    auto = memory.recall(query, project_id=project, mode="auto")
-    assert auto.route.explicit is False
-    assert auto.degraded is None  # running the deep stage is not a failure
-
-    explicit = memory.recall(query, project_id=project, mode="deep")
-    assert explicit.route.explicit is True
-    # The same query under explicit deep does surface PPR-sourced facts.
-    explicit_sources = {f.source for f in explicit.facts} | {
-        part for f in explicit.facts for part in f.path
-    }
-    assert explicit_sources & {"ppr", "rewrite"}
+# ── routing ─────────────────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize(
-    ("query", "kind"),
+    "query,kind,reason",
     [
-        ("billing-service", "point"),
-        ("billing service 和 payment gateway 的关系", "relational"),
-        ("总结一下 billing 系统都有哪些组件", "global"),
-        ("payment gateway 依赖哪些组件", "relational"),
+        ("billing-service", "point", None),
+        ("billing 和 payment 之间是什么关系", "relational", "relational_marker"),
+        ("总结一下做过哪些工作", "global", "global_marker"),
+        ("以前 billing 用的是什么", "temporal", "temporal_hint"),
     ],
 )
-def test_router_classifies(query: str, kind: str):
-    assert route_query(query).kind == kind
+def test_router_classifies_the_query(query: str, kind: str, reason: str | None):
+    """Routing is recorded for observability; it no longer selects a path.
+
+    A plain point query carries no reason: nothing matched, which is the honest
+    answer rather than a label invented to fill the field.
+    """
+    plan = route_query(query)
+    assert plan.kind == kind
+    if reason is None:
+        assert plan.reasons == []
+    else:
+        assert reason in plan.reasons
 
 
-def test_router_is_fast_after_warmup():
-    route_query("warm up")
-    plan = route_query("anything at all")
-    assert plan.latency_us < 50_000  # generous for CI; typically < 1 ms
+def test_route_plan_has_no_deep_flag():
+    """``use_deep`` is gone: a leftover caller would be silently misled."""
+    plan = route_query("billing 和 payment 的关系")
+    assert not hasattr(plan, "use_deep")
+    assert not hasattr(plan, "explicit")
 
 
-def test_fast_path_returns_connected_facts(memory: MemorySystem, project: str):
+def test_result_has_no_community_or_rewrite_fields(memory: MemorySystem, project: str):
+    build_graph(memory, project)
+    result = memory.recall("billing-service", project_id=project)
+    payload = result.to_dict()
+    assert "communities" not in payload
+    assert "rewrites" not in payload
+    assert "deep" not in payload["route"]
+
+
+# ── fast path ───────────────────────────────────────────────────────────
+
+
+def test_fast_path_returns_incident_facts(memory: MemorySystem, project: str):
     build_graph(memory, project)
     result = memory.recall("billing-service", project_id=project, mode="fast")
-    facts = {f"{f.head.name} {f.edge.relation} {f.tail.name}" for f in result.facts}
-    assert "billing-service depends_on payment-gateway" in facts
-    assert result.degraded is None
+    names = edge_names(result)
+    assert "billing-service uses postgres" in names
+    assert "billing-service owns invoice-worker" in names
 
 
-def test_recall_is_project_isolated(memory: MemorySystem, project: str):
+def test_fact_lookup_works_with_no_matching_episode(memory: MemorySystem, project: str):
+    """L3's real job: a query matching no episode still gets its facts."""
+    build_graph(memory, project)
+    result = memory.recall("payment-gateway depends_on bank-api", project_id=project)
+    assert not result.episodes
+    assert result.facts
+
+
+def test_fast_path_does_not_cross_projects(memory: MemorySystem, project: str):
     build_graph(memory, project)
     memory.ensure_project("proj-b")
     memory.l3.add_fact("proj-b", FactInput(head="billing-service", relation="uses", tail="mysql"))
@@ -99,21 +103,6 @@ def test_recall_is_project_isolated(memory: MemorySystem, project: str):
     tails = {f.tail.name for f in result.facts}
     assert "postgres" in tails
     assert "mysql" not in tails
-
-
-def test_deep_path_runs_pagerank(memory: MemorySystem, project: str):
-    build_graph(memory, project)
-    result = memory.recall("how are billing service and tls certificate connected", project_id=project, mode="deep")
-    sources = {f.source for f in result.facts}
-    assert sources & {"ppr", "rewrite", "vector", "path:1", "path:2"}
-    assert result.route.use_deep is True
-
-
-def test_multi_hop_reaches_distant_node(memory: MemorySystem, project: str):
-    build_graph(memory, project)
-    result = memory.recall("billing-service", project_id=project, mode="deep")
-    all_heads_or_tails = {f.head.name for f in result.facts} | {f.tail.name for f in result.facts}
-    assert "tls-certificate" in all_heads_or_tails
 
 
 def test_fast_path_scans_the_edge_table_once(memory: MemorySystem, project: str):
@@ -141,29 +130,10 @@ def test_fast_path_scans_the_edge_table_once(memory: MemorySystem, project: str)
     finally:
         del memory.store.query  # restore the class method
     assert result.facts, "fixture graph should answer this query"
-    assert "fast_path_thin" not in result.route.reasons, "deep path would add its own reads"
     assert len(edge_reads) == 1
 
 
-def test_deep_timeout_budget_is_enforced(memory: MemorySystem, project: str):
-    """``deep_timeout_ms`` is the ceiling for PPR + rewrites + communities.
-
-    It used to be declared and never read: a large graph could spend unbounded
-    time in the deep path no matter what the config said. An exhausted budget
-    skips the deep stages (the fast path answer still stands) instead of
-    running them anyway.
-    """
-    build_graph(memory, project)
-    CommunityIndex(memory.store, memory.l3, min_size=2).rebuild(project)
-    query = "how are billing service and tls certificate connected"
-    baseline = memory.recall(query, project_id=project, mode="deep")
-    assert baseline.communities  # the deep path scored stored communities
-
-    memory.config.l3.deep_timeout_ms = 0
-    starved = memory.recall(query, project_id=project, mode="deep")
-    assert starved.communities == []
-    assert starved.facts  # the fast path is not under this budget
-    assert starved.degraded is None  # a budget is not a failure
+# ── fusion ──────────────────────────────────────────────────────────────
 
 
 def test_rrf_fusion_prefers_agreement():
@@ -176,15 +146,6 @@ def test_rrf_fusion_prefers_agreement():
     b = [Item("y"), Item("z")]
     fused = rrf_fuse([a, b], key=lambda i: i.key)
     assert fused[0].key == "y"
-
-
-def test_communities_detected_and_searchable(memory: MemorySystem, project: str):
-    build_graph(memory, project)
-    index = CommunityIndex(memory.store, memory.l3, min_size=2)
-    communities = index.rebuild(project)
-    assert communities
-    result = memory.recall("总结一下 billing 系统都有哪些组件", project_id=project)
-    assert result.communities
 
 
 def test_token_budget_trims_results(memory: MemorySystem, project: str):
@@ -212,12 +173,10 @@ def test_recall_includes_episodes(memory: MemorySystem, project: str):
     assert "retries" in result.episodes[0].episode.summary
 
 
-def edge_names(result) -> set[str]:
-    return {f"{f.head.name} {f.edge.relation} {f.tail.name}" for f in result.facts}
+# ── evidence and forgetting ─────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("mode", ["fast", "deep"])
-def test_forgotten_episode_stops_serving_its_facts(memory: MemorySystem, project: str, mode: str):
+def test_forgotten_episode_stops_serving_its_facts(memory: MemorySystem, project: str):
     """Forget must retire the L3 edges whose only source it archived.
 
     L2 filters ``meta.forgotten_at`` on its own; the graph reads the edge table
@@ -233,16 +192,18 @@ def test_forgotten_episode_stops_serving_its_facts(memory: MemorySystem, project
         facts=[{"head": "billing-service", "relation": "located_in", "tail": "eu-west-1"}],
     )
     memory_id = remembered["memory_id"]
-    assert "billing-service located_in eu-west-1" in edge_names(memory.recall("billing-service", project_id=project, mode=mode))
+    assert "billing-service located_in eu-west-1" in edge_names(
+        memory.recall("billing-service", project_id=project)
+    )
 
     notepad = MemoryNotepad(memory)
     notepad.forget(memory_id)
-    hidden = memory.recall("billing-service", project_id=project, mode=mode)
+    hidden = memory.recall("billing-service", project_id=project)
     assert memory_id not in [h.episode.memory_id for h in hidden.episodes]
     assert "billing-service located_in eu-west-1" not in edge_names(hidden)
 
     notepad.restore(memory_id)
-    restored = memory.recall("billing-service", project_id=project, mode=mode)
+    restored = memory.recall("billing-service", project_id=project)
     assert "billing-service located_in eu-west-1" in edge_names(restored)
 
 
@@ -270,6 +231,9 @@ def test_fact_with_one_live_source_outlives_a_forgotten_one(memory: MemorySystem
     MemoryNotepad(memory).forget(first["memory_id"])
     result = memory.recall("billing-service postgres", project_id=project, mode="fast")
     assert "billing-service uses postgres" in edge_names(result)
+
+
+# ── adjacency cache ─────────────────────────────────────────────────────
 
 
 def test_adjacency_cache_invalidates_on_edge_updates(memory: MemorySystem, project: str):
@@ -324,95 +288,6 @@ def test_adjacency_cache_invalidates_on_edge_updates(memory: MemorySystem, proje
     assert len(other) == 2
 
 
-def test_communities_ignore_disputed_and_forgotten_source_edges(memory: MemorySystem, project: str):
-    """Communities must be built from the graph the rest of the system serves.
-
-    Disputed edges were competing in label propagation and their facts were
-    quoted in the cluster summary; claims whose every source was forgotten
-    kept binding their endpoints together — while L2 recall and the adjacency
-    cache both refuse those rows.
-    """
-    from memory_system.communities import CommunityIndex
-    from memory_system.summary import MemoryNotepad
-
-    index = CommunityIndex(memory.store, memory.l3, min_size=2, episodic=memory.l2)
-
-    def communities_by_name(project_id):
-        """{entity name: community id} — members are entity ids."""
-        names = {
-            row["entity_id"]: row["name"]
-            for row in memory.store.query("SELECT entity_id, name FROM l3_entities")
-        }
-        labels = {}
-        for community in index.rebuild(project_id):
-            for member in community.members:
-                labels[names[member]] = community.community_id
-        return labels
-
-    # Two clusters: alpha/beta tight, gamma/delta tight. The disputed edge
-    # must not glue them together.
-    memory.l3.add_fact(project, FactInput(head="alpha", relation="uses", tail="beta", confidence=0.9))
-    memory.l3.add_fact(project, FactInput(head="beta", relation="uses", tail="alpha2", confidence=0.9))
-    memory.l3.add_fact(project, FactInput(head="gamma", relation="uses", tail="delta", confidence=0.9))
-    memory.l3.add_fact(project, FactInput(head="delta", relation="uses", tail="gamma2", confidence=0.9))
-    bridged = memory.l3.add_fact(
-        project, FactInput(head="beta", relation="uses", tail="gamma", confidence=0.9)
-    )
-    memory.store.execute(
-        "UPDATE l3_edges SET meta = json_set(meta, '$.disputed', 1) WHERE edge_id = ?",
-        (bridged.edge.edge_id,),
-    )
-
-    labels = communities_by_name(project)
-    assert labels["beta"] != labels["gamma"]
-
-    # A claim whose every source was forgotten must not bind its endpoints.
-    episode = memory.remember(project_id=project, summary="epsilon service runs on zeta")
-    memory.l3.add_fact(
-        project,
-        FactInput(head="epsilon", relation="uses", tail="zeta", confidence=0.9,
-                  episode_ids=[episode["memory_id"]]),
-    )
-    labels = communities_by_name(project)
-    assert labels["epsilon"] == labels["zeta"]  # bound before the forget
-
-    MemoryNotepad(memory).forget(episode["memory_id"])
-    labels = communities_by_name(project)
-    epsilon, zeta = labels.get("epsilon"), labels.get("zeta")
-    # After the forget the pair must not share a cluster: isolated entities
-    # fall under min_size and drop out entirely (None), or land elsewhere.
-    assert epsilon is None or zeta is None or epsilon != zeta
-
-
-def test_as_of_recall_answers_the_belief_state_at_that_time(memory: MemorySystem, project: str):
-    """``as_of`` must select the validity window, not be dropped: recall at T
-    shows the edges whose interval covers T — earlier beliefs stay visible
-    after they were superseded by intuition of "current", closed/retracted
-    rows are hidden after their ``valid_to``, future-dated facts do not leak
-    back in."""
-    early = memory.l3.add_fact(
-        project,
-        FactInput(head="gateway", relation="depends_on", tail="bank-api"),
-        recorded_at="2026-01-01T00:00:00+00:00",
-    )
-    assert early.status != "rejected"
-    memory.l3.close_edge(early.edge.edge_id, valid_to="2026-03-01T00:00:00+00:00")
-    late = memory.l3.add_fact(
-        project,
-        FactInput(head="gateway", relation="depends_on", tail="bank-api-eu"),
-        recorded_at="2026-04-01T00:00:00+00:00",
-    )
-    assert late.status != "rejected"
-
-    between = memory.recall("gateway depends_on", project_id=project, as_of="2026-02-01T00:00:00+00:00")
-    tails = {h.tail.name for h in between.facts}
-    assert "bank-api" in tails
-    assert "bank-api-eu" not in tails  # valid_from is 2026-04-01: not believed yet
-
-    after = memory.recall("gateway depends_on", project_id=project, as_of="2026-05-01T00:00:00+00:00")
-    tails = {h.tail.name for h in after.facts}
-    assert "bank-api-eu" in tails
-    assert "bank-api" not in tails  # closed at 2026-03-01
 def test_adjacency_cache_notices_an_equal_length_meta_rewrite(memory: MemorySystem, project: str):
     """Disputing an edge must invalidate the adjacency cache even when the
     serialized `meta` keeps its exact character length.
@@ -454,3 +329,37 @@ def test_adjacency_cache_notices_an_equal_length_meta_rewrite(memory: MemorySyst
     memory.retriever._adjacency([project])
     stamp_after = memory.retriever._adjacency_cache[0]
     assert stamp_after != stamp_before
+
+
+# ── temporal belief state ───────────────────────────────────────────────
+
+
+def test_as_of_recall_answers_the_belief_state_at_that_time(memory: MemorySystem, project: str):
+    """``as_of`` must select the validity window, not be dropped: recall at T
+    shows the edges whose interval covers T — earlier beliefs stay visible
+    after they were superseded by intuition of "current", closed/retracted
+    rows are hidden after their ``valid_to``, future-dated facts do not leak
+    back in."""
+    early = memory.l3.add_fact(
+        project,
+        FactInput(head="gateway", relation="depends_on", tail="bank-api"),
+        recorded_at="2026-01-01T00:00:00+00:00",
+    )
+    assert early.status != "rejected"
+    memory.l3.close_edge(early.edge.edge_id, valid_to="2026-03-01T00:00:00+00:00")
+    late = memory.l3.add_fact(
+        project,
+        FactInput(head="gateway", relation="depends_on", tail="bank-api-eu"),
+        recorded_at="2026-04-01T00:00:00+00:00",
+    )
+    assert late.status != "rejected"
+
+    between = memory.recall("gateway depends_on", project_id=project, as_of="2026-02-01T00:00:00+00:00")
+    tails = {h.tail.name for h in between.facts}
+    assert "bank-api" in tails
+    assert "bank-api-eu" not in tails  # valid_from is 2026-04-01: not believed yet
+
+    after = memory.recall("gateway depends_on", project_id=project, as_of="2026-05-01T00:00:00+00:00")
+    tails = {h.tail.name for h in after.facts}
+    assert "bank-api-eu" in tails
+    assert "bank-api" not in tails  # closed at 2026-03-01

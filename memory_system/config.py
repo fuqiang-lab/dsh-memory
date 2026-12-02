@@ -199,26 +199,10 @@ class L3Config:
     # graph: a slow seed read would otherwise turn the budget into "return
     # nothing" on machines that are merely cold.
     fast_timeout_ms: int = 200
-    # --- deep path ---
-    deep_max_hops: int = 3  # hard ceiling from the design document
-    deep_ppr_alpha: float = 0.15  # restart probability
-    deep_ppr_iterations: int = 24
-    deep_ppr_max_nodes: int = 400
-    deep_top_k: int = 20
-    # Enforced across PPR iterations, rewrite probes and community scoring;
-    # whatever finished in budget is returned (see Retriever._deep_path).
-    deep_timeout_ms: int = 2000
-    deep_max_rewrites: int = 2  # design allows <=4; 2 keeps the budget honest
-    deep_token_budget: int = 2400
     # --- fusion ---
     rrf_k: int = 60
     # Edge types that are always traversable (precondition for the whitelist).
     traversal_edge_allowlist: tuple[str, ...] | None = None  # None = all
-    # Community detection threshold. (``community_max_size`` was removed:
-    # nothing consumed it — label propagation cannot cap a community without
-    # splitting, so exposing the knob was promising behavior that never
-    # existed.)
-    community_min_size: int = 3
 
 
 @dataclass(slots=True)
