@@ -57,3 +57,8 @@ Temp/
 # One-off repository repair backups (see git repair notes)
 .git-repair-backup-*/
 .git-repair-*/
+
+# Reference PDFs kept locally while reading a paper. Large, third-party and not
+# part of the implementation, so they stay out of history. The design notes that
+# cite them belong in docs/*.md instead.
+docs/*.pdf
