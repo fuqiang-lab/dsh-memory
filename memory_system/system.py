@@ -402,18 +402,30 @@ class MemorySystem:
         include_dormant: bool = False,
         as_of: str | None = None,
         explain: bool = False,
-        forest: bool = False,
+        # ``None`` means "whatever SearchOptions defaults to" (the forest). A
+        # literal ``False`` default here is what made the forest unreachable
+        # before: every caller that did not mention it silently got top-K, and
+        # the selector never ran. Passing ``None`` through keeps one default in
+        # one place instead of two that can drift apart.
+        forest: bool | None = None,
+        legacy_topk: bool = False,
+        forest_k: int | None = None,
     ) -> SearchResult:
-        options = SearchOptions(
-            project_ids=[project_id],
-            mode=mode,
-            k_l2=k_l2,
-            k_l3=k_l3,
-            include_dormant=include_dormant,
-            as_of=as_of,
-            explain=explain,
-            forest=forest,
-        )
+        overrides: dict[str, Any] = {
+            "project_ids": [project_id],
+            "mode": mode,
+            "k_l2": k_l2,
+            "k_l3": k_l3,
+            "include_dormant": include_dormant,
+            "as_of": as_of,
+            "explain": explain,
+            "legacy_topk": legacy_topk,
+        }
+        if forest is not None:
+            overrides["forest"] = forest
+        if forest_k is not None:
+            overrides["forest_k"] = forest_k
+        options = SearchOptions(**overrides)
         return self.retriever.search(query, options)
 
     def explain(self, *, edge_id: str | None = None, memory_id: str | None = None) -> dict[str, Any]:

@@ -56,18 +56,34 @@ export function formatRecall(recall) {
   const payload = recall?.result ?? recall ?? {}
   const episodes = Array.isArray(payload.episodes) ? payload.episodes : []
   const facts = Array.isArray(payload.facts) ? payload.facts : []
+  const forest = payload.forest && typeof payload.forest === 'object' ? payload.forest : null
   const disclosure =
     typeof payload.disclosure === 'string' ? payload.disclosure : payload.disclosure?.text ?? ''
   const degraded = typeof payload.degraded === 'string' ? payload.degraded.trim() : ''
   const lines = []
   if (episodes.length > 0) {
-    lines.push('### 相关事件')
+    // Mark the evidence chains a memory belongs to, so a reader can tell an
+    // anchor (depth 0) from context recovered through it. Without this the list
+    // looks like an ordinary ranking and the reason a low-similarity memory is
+    // present is invisible.
+    const unchained = !forest || forest.components === undefined
+    lines.push(unchained ? '### 相关事件' : '### 相关事件（证据森林）')
     episodes.forEach((item, index) => {
       const id = item.memory_id ?? item.id ?? '?'
       const meta = [item.event_type, item.project_id, item.created_at?.slice?.(0, 10)]
         .filter(Boolean)
         .join(' · ')
-      lines.push(`${index + 1}. [\`${id}\`] ${item.summary ?? item.text ?? ''}${meta ? `（${meta}）` : ''}`)
+      let suffix = ''
+      if (!unchained) {
+        const depth = Number(item.depth ?? 0)
+        const via = item.via_anchor
+          ? `，由 \`${item.via_anchor}\` 以 ${item.via_role ?? 'relation'} 引入`
+          : ''
+        suffix = depth > 0 ? `〔链${Number(item.component ?? 0) + 1}·第${depth}层${via}〕` : `〔链${Number(item.component ?? 0) + 1}·锚点〕`
+      }
+      lines.push(
+        `${index + 1}. [\`${id}\`] ${item.summary ?? item.text ?? ''}${meta ? `（${meta}）` : ''}${suffix ? ` ${suffix}` : ''}`,
+      )
     })
   }
   if (facts.length > 0) {
@@ -84,6 +100,23 @@ export function formatRecall(recall) {
   }
   if (lines.length === 0) {
     return disclosure ? `${disclosure}\n\n没有检索到相关记忆。` : '没有检索到相关记忆。'
+  }
+  // One line of provenance for the selection itself: how many independent
+  // evidence chains were opened out of how many candidates. A reader that sees
+  // "3 chains / 24 candidates" knows the answer is structured, not a top-N cut.
+  if (forest && forest.components > 0) {
+    const superseded = Array.isArray(forest.suppressed_redundant)
+      ? forest.suppressed_redundant.length
+      : 0
+    const parts = [
+      `证据森林：${forest.components} 条证据链`,
+      `${forest.selected ?? episodes.length} 条记忆`,
+      `候选 ${forest.candidates ?? '?'} 条`,
+    ]
+    if (superseded > 0) parts.push(`合并重复 ${superseded} 条`)
+    const trimmed = Number(forest.trimmed_by_budget ?? 0)
+    if (trimmed > 0) parts.push(`超出条数上限 ${trimmed} 条`)
+    lines.push(`_${parts.join(' · ')}_`)
   }
   return `${disclosure ? `${disclosure}\n\n` : ''}${lines.join('\n')}`
 }
@@ -243,17 +276,26 @@ export function buildTools({
         query: { type: 'string', required: true, description: '要检索的内容，用用户的原话或关键实体。' },
         limit: { type: 'number', description: '返回条数，默认 8，最多 30。' },
         project: { type: 'string', description: '项目 id；省略则用当前工作目录对应的项目。' },
+        forest_k: {
+          type: 'number',
+          description:
+            '证据森林的选择预算（默认 10，最多 40）：候选图里最多选入多少条。增大它会允许更多互补证据，但也更贵。',
+        },
       },
       output: TEXT_OUTPUT,
       isConcurrencySafe: () => true,
       async execute(args, exec) {
         const projectId = args.project || (await requireProject(exec))
         const limit = Math.min(Math.max(Number(args.limit) || 8, 1), 30)
-        const result = await call(
-          'memory.recall',
-          { project_id: projectId, query: args.query, k_l2: limit, k_l3: limit },
-          exec?.signal,
-        )
+        const payload = { project_id: projectId, query: args.query, k_l2: limit, k_l3: limit }
+        // Only forward forest_k when the caller set it: an explicit value would
+        // override the config default for everybody, and the selector needs the
+        // *pool* (candidate_m) rather than the returned count to do its job.
+        const forestK = Number(args.forest_k)
+        if (Number.isFinite(forestK) && forestK > 0) {
+          payload.forest_k = Math.min(Math.max(forestK, 1), 40)
+        }
+        const result = await call('memory.recall', payload, exec?.signal)
         return textOutput(formatRecall(result))
       },
     },

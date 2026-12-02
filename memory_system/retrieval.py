@@ -35,26 +35,30 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Literal, Sequence
 
+from .candidate_graph import CandidateGraph, build_candidate_graph, seed_pool
 from .config import MemoryConfig
 from .embedding import EmbeddingProvider
-from .forest import LINK_ROLE, Candidate, Relation, select
+from .evidence import (
+    candidates_from_graph,
+    relations_from_verified,
+    suppress_redundant,
+    verify_edges,
+)
+from .forest import select
 from .l2 import EpisodeHit, EpisodicMemory
 from .l3 import Edge, Entity, SemanticMemory
 from .links import EpisodeLinker
+from .serialize import serialize
 from .storage import Store, json_loads
 from .text import estimate_tokens, fts_match_expression, keywords
 
 Mode = Literal["auto", "fast"]
 QueryKind = Literal["point", "relational", "global", "temporal"]
 
-#: Candidate-pool multiplier for the forest selector (see ``SearchOptions``).
-FOREST_POOL = 4
-#: Cost of opening an independent evidence chain, and the price of one unit of
-#: relation uncertainty. The paper's exact-refinement values (§4.1). Both are
-#: scores on the same scale as L2's ``similarity × retention``, which is why they
-#: live in the same units and can be compared directly.
-FOREST_KAPPA = 0.12
-FOREST_LAMBDA = 0.1
+# The forest's constants (κ, λ, pool sizes) live in ``config.ForestConfig``, not
+# here: two copies of a tuned number drift apart, and the config is what a reader
+# can actually change. ``FOREST_POOL``/``FOREST_KAPPA``/``FOREST_LAMBDA`` were
+# removed when the selector was wired in for that reason.
 
 CJK_RELATIONAL = ("的关系", "什么关系", "之间", "影响", "导致", "依赖", "关联", "为什么", "如何影响")
 EN_RELATIONAL = ("relationship", "related", "connect", "why does", "leads to", "causes", "depends on", "between")
@@ -91,13 +95,17 @@ class SearchOptions:
     as_of: str | None = None
     token_budget: int = 2000
     explain: bool = False
-    # Query-aware evidence forest (GraphMemix §3.5). Off by default: it changes
-    # *which* memories come back, and that decision belongs to an explicit opt-in
-    # until the measurement shows it beats point-wise selection.
-    forest: bool = False
-    # How many candidates per requested slot the forest may choose from. The
-    # pool has to exceed k or the selector can only reorder, never recover.
-    forest_pool: int = 4
+    # Query-aware evidence forest (GraphMemix §3.5). **On by default**: the
+    # forest is the recall *mechanism*, not an optional extra -- top-K reranking
+    # is exactly the baseline the paper replaces, and leaving it as the default
+    # meant the selector never ran. ``legacy_topk=True`` restores the old
+    # re-rank-and-cut behaviour so the two can be compared on the same store.
+    forest: bool = True
+    legacy_topk: bool = False
+    # Selection ceiling. This bounds the *proposal* stage of the solver (paper
+    # K), not what a reader may receive: ``reader_budget_tokens`` /
+    # ``reader_max_items`` limit serialization separately.
+    forest_k: int = 10
 
 
 @dataclass(slots=True)
@@ -144,9 +152,10 @@ class SearchResult:
     # ``degraded`` so a caller watching that field still sees real failures.
     trimmed: bool = False
     tokens_estimated: int = 0
-    # Present only when ``SearchOptions.forest`` selected the L2 half; reports
-    # what the selector chose (nodes, trusted edges, component count) so a caller
-    # can tell "found more" from "reordered the same".
+    # Present only when the forest selected the L2 half; reports what the
+    # selector chose (nodes, trusted edges, component count, per-item utility and
+    # serialization depth) so a caller can tell "found more" from "reordered the
+    # same", and so an answer can explain why a low-similarity memory is present.
     forest: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -242,36 +251,67 @@ class Retriever:
         if not query or not project_ids:
             return result
 
-        # 1. L2 recall always (cheap, and the "what happened" half of recall).
-        # ``include_archived`` stays False: a user-archived row must not come
-        # back just because the caller widened the decay window.
+        # 1. L2 recall. Two mutually exclusive paths:
+        #
+        #    * forest (default) -- build a bounded candidate graph from the
+        #      query, verify which relations carry evidence, and let the forest
+        #      objective decide *which memories are in the answer*;
+        #    * legacy_topk -- rerank and cut at k_l2 (the baseline the paper
+        #      replaces, kept for A/B measurement on the same store).
+        #
+        # ``include_archived`` stays False either way: a user-archived row must
+        # not come back just because the caller widened the decay window.
         t0 = time.perf_counter()
-        try:
-            result.episodes = self.episodic.search(
-                query,
-                project_ids=project_ids,
-                # The forest needs a *pool* to choose from, not the final cut: a
-                # selector handed exactly k candidates can only reorder them. The
-                # extra candidates cost one kNN with a larger k, no extra query.
-                k=max(options.k_l2, FOREST_POOL * options.k_l2) if options.forest else options.k_l2,
-                include_dormant=options.include_dormant,
-                until=options.as_of,
-            )
-        except Exception as exc:  # noqa: BLE001 - recall must never break the turn
-            result.degraded = f"l2_search_failed: {type(exc).__name__}: {exc}"
-            result.episodes = []
+        use_forest = options.forest and not options.legacy_topk
+        if use_forest:
+            try:
+                result.episodes, result.forest = self._select_forest(
+                    query, project_ids, options, result
+                )
+            except Exception as exc:  # noqa: BLE001 - selection is an enhancement
+                # A forest that fails must not cost the caller its recall. Fall
+                # back to the point-wise list, which is the pre-forest behaviour:
+                # returning nothing because the selector raised would be strictly
+                # worse than the baseline it replaced.
+                result.forest = None
+                result.degraded = f"forest_failed: {type(exc).__name__}: {exc}"
+                try:
+                    result.episodes = self.episodic.search(
+                        query,
+                        project_ids=project_ids,
+                        k=options.k_l2,
+                        include_dormant=options.include_dormant,
+                        until=options.as_of,
+                    )
+                except Exception as fallback_exc:  # noqa: BLE001
+                    result.degraded = (
+                        f"l2_search_failed: {type(fallback_exc).__name__}: {fallback_exc}"
+                    )
+                    result.episodes = []
+        else:
+            try:
+                result.episodes = self.episodic.search(
+                    query,
+                    project_ids=project_ids,
+                    k=options.k_l2,
+                    include_dormant=options.include_dormant,
+                    until=options.as_of,
+                )
+            except Exception as exc:  # noqa: BLE001 - recall must never break the turn
+                result.degraded = f"l2_search_failed: {type(exc).__name__}: {exc}"
+                result.episodes = []
         result.timings_ms["l2"] = round((time.perf_counter() - t0) * 1000, 2)
 
-        if options.forest and result.episodes:
-            t0 = time.perf_counter()
+        # Reinforcement happens once, on the final selection. On the forest path
+        # the pool is a scratch surface: reinforcing it would count memories the
+        # objective then dropped as if they had been recalled.
+        if use_forest and result.episodes:
             try:
-                self._apply_forest(result, options)
-            except Exception as exc:  # noqa: BLE001 - selection is an enhancement
-                # A forest that fails must not cost the caller its recall: the
-                # point-wise list is already correct, just shorter-sighted.
-                result.degraded = f"forest_failed: {type(exc).__name__}: {exc}"
-                result.episodes = result.episodes[: options.k_l2]
-            result.timings_ms["forest"] = round((time.perf_counter() - t0) * 1000, 2)
+                ids = [hit.episode.memory_id for hit in result.episodes]
+                if self.episodic.cfg.reinforce_on_retrieve:
+                    self.episodic.reinforce(ids)
+            except Exception:  # noqa: BLE001 - reinforcement is not recall
+                pass
 
         # 2. L3 fast path
         t0 = time.perf_counter()
@@ -302,67 +342,175 @@ class Retriever:
         return result
 
     # ══ forest selection ════════════════════════════════════════════════
-    def _apply_forest(self, result: SearchResult, options: SearchOptions) -> None:
-        """Re-select the L2 half as an evidence forest instead of a ranked list.
+    def _select_forest(
+        self,
+        query: str,
+        project_ids: Sequence[str],
+        options: SearchOptions,
+        result: SearchResult,
+    ) -> tuple[list[EpisodeHit], dict[str, Any]]:
+        """L2 half as an evidence forest (GraphMemix §3.3-§3.5, §A.5).
 
-        Node utility ``p_i`` is the score L2 already computed
-        (``similarity × (0.2 + 0.8 × retention)``), so no model call and no extra
-        scoring pass is involved. Relations come from ``l2_links`` -- typed
-        structural facts ("same session", "written next door"), which stand in
-        for the paper's LLM Evidence-Chain Verifier because they state the same
-        kind of thing from data we already recorded.
+        The four stages map one-to-one onto the paper:
 
-        The pool is deliberately larger than ``k``: a selector handed exactly the
-        final ``k`` could only reorder them, and the whole point is recovering a
-        memory that point-wise ranking pushed out.
+        1. *seed* -- multi-view retrieval, max-pooled (`candidate_graph.seed_pool`);
+        2. *expand* -- bounded H-hop discovery graph, capped at M candidates;
+        3. *verify* -- node utility ``p_i`` and role-gated relation reliability
+           (``evidence``), with the LLM verifiers replaceable by structure;
+        4. *solve* -- the two-stage forest solver, then §A.5 serialization.
+
+        Every stage is bounded by config, so the cost is a function of the pool
+        size rather than of the archive. If any stage raises, ``search`` falls
+        back to the point-wise list and records ``forest_failed`` in ``degraded``
+        -- the selector must be able to fail without costing the caller recall.
         """
-        episodes = result.episodes
-        if not episodes:
-            return
-        candidates = [Candidate(h.episode.memory_id, h.score) for h in episodes]
-        scored_ids = [c.id for c in candidates]
+        fcfg = self.config.forest
+        timings = result.timings_ms
 
-        linker = self.links
-        relations: list[Relation] = []
-        if linker is not None:
-            adjacency = linker.neighbours(scored_ids)
-            seen: set[tuple[str, str]] = set()
-            for memory_id, links in adjacency.items():
-                for link in links:
-                    other = link.dst_id if link.src_id == memory_id else link.src_id
-                    if other not in scored_ids:
-                        continue  # only relations inside the pool can be used
-                    role = LINK_ROLE.get(link.kind)
-                    if role is None:
-                        continue
-                    key = (memory_id, other) if memory_id <= other else (other, memory_id)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    relations.append(Relation(a=memory_id, b=other, role=role, weight=link.weight))
+        seeds, seed_truncated = seed_pool(
+            self.episodic,
+            query,
+            project_ids,
+            cfg=fcfg,
+            include_dormant=options.include_dormant,
+            until=options.as_of,
+        )
+        if not seeds:
+            return [], {"nodes": 0, "seeds": 0, "edges": 0, "empty": True}
 
+        graph = build_candidate_graph(
+            seeds,
+            episodic=self.episodic,
+            linker=self.links,
+            project_ids=project_ids,
+            cfg=fcfg,
+            seed_truncated=seed_truncated,
+            query=query,
+            include_dormant=options.include_dormant,
+        )
+        timings["forest_graph"] = graph.timings_ms.get("total", 0.0)
+
+        # Edges are verified before utilities because an expanded node's support
+        # is derived from the anchor that explains it (see ``anchor_support``).
+        verified = verify_edges(graph, cfg=fcfg)
+        candidates = candidates_from_graph(graph, cfg=fcfg, verified=verified)
+        # Two near-identical memories would each clear kappa on their own, so
+        # the solver would keep both as independent chains. Suppress restatements
+        # before selection, not after: dropping one afterwards would leave the
+        # objective describing a set that was never chosen.
+        candidates, suppressed = suppress_redundant(candidates, graph, cfg=fcfg)
+        if suppressed:
+            dropped_ids = {dropped for dropped, _ in suppressed}
+            graph = _without_nodes(graph, dropped_ids)
+            verified = [v for v in verified if v.node_id not in dropped_ids]
+        relations = relations_from_verified(verified)
+
+        k = max(1, min(options.forest_k, len(candidates)))
         selection = select(
             candidates,
             relations,
-            k=options.k_l2,
-            kappa=FOREST_KAPPA,
-            lam=FOREST_LAMBDA,
+            k=k,
+            kappa=fcfg.kappa,
+            lam=fcfg.lam,
         )
-        if not selection.nodes:
-            result.episodes = episodes[: options.k_l2]
-            return
 
-        order = {memory_id: i for i, memory_id in enumerate(selection.nodes)}
-        by_id = {h.episode.memory_id: h for h in episodes}
-        # Serialize as the paper does (§A.5): highest-utility memory of each
-        # component first, then its neighbours, so a reader sees the anchor before
-        # the context recovered through it.
-        picked = [by_id[m] for m in selection.nodes if m in by_id]
-        picked.sort(key=lambda h: order.get(h.episode.memory_id, 0))
-        for i, hit in enumerate(picked):
-            hit.rank = i + 1
-        result.episodes = picked
-        result.forest = selection.to_dict()
+        utilities = {c.id: c.utility for c in candidates}
+        roles = {}
+        for edge in verified:
+            lo, hi = (edge.anchor_id, edge.node_id)
+            roles[(lo, hi) if lo <= hi else (hi, lo)] = edge.role
+        retrieval_order = {
+            node.memory_id: node.retrieval_rank for node in graph.ordered_nodes()
+        }
+        ordered = serialize(
+            selection,
+            utilities=utilities,
+            roles=roles,
+            retrieval_order=retrieval_order,
+        )
+
+        # Map back to the pool's ``EpisodeHit`` objects so retention, state and
+        # the episode itself stay attached to the selection.
+        pool: dict[str, EpisodeHit] = {
+            hit.episode.memory_id: hit
+            for hit in _pool_hits(graph, self.episodic)
+        }
+        # The objective decides *which* memories are evidence; the caller's limit
+        # and the reader item cap decide how many a reader actually receives. Both
+        # must be honoured here, or "limit" becomes advisory: with the forest on by
+        # default, ``memory_search(limit=3)`` returned 4 because ``k_l2`` only ever
+        # reached the legacy path.
+        #
+        # Trimming follows serialization order and keeps chains whole where it
+        # can: items arrive grouped by component with each anchor before its
+        # children, so cutting a prefix drops the last chains rather than orphans
+        # a child from the anchor that justified it.
+        limit = max(1, min(options.k_l2, fcfg.reader_max_items))
+        items = ordered.items
+        if len(items) > limit:
+            kept_components: set[int] = set()
+            trimmed_items = []
+            for item in items:
+                # A chain may finish past the cut only if its anchor already
+                # made it in; otherwise stop before opening a new one.
+                if len(trimmed_items) >= limit and item.component not in kept_components:
+                    continue
+                trimmed_items.append(item)
+                kept_components.add(item.component)
+            report_note = len(items) - len(trimmed_items)
+            items = trimmed_items
+        else:
+            report_note = 0
+
+        picked: list[EpisodeHit] = []
+        for item in items:
+            hit = pool.get(item.memory_id)
+            if hit is None:
+                continue
+            hit.rank = item.rank
+            hit.utility = item.utility
+            hit.component = item.component
+            hit.depth = item.depth
+            hit.via_anchor = item.via[0] if item.via else None
+            hit.via_role = item.via[1] if item.via else None
+            picked.append(hit)
+
+        report: dict[str, Any] = {
+            "graph": graph.to_dict(),
+            "candidates": len(candidates),
+            "suppressed_redundant": [
+                {"memory_id": dropped, "restates": kept_for}
+                for dropped, kept_for in suppressed
+            ],
+            "k": k,
+            "verified_edges": len(verified),
+            "objective": round(selection.objective, 6),
+            "components": selection.components,
+            "roots": list(ordered.roots),
+            "selected": len(picked),
+            # How many selected memories the reader budget cut. Distinct from
+            # ``suppressed_redundant``: those were never evidence, these were
+            # evidence that did not fit the requested count.
+            "trimmed_by_budget": report_note,
+            "edges": [
+                {"anchor_id": v.anchor_id, "node_id": v.node_id,
+                 "role": v.role, "weight": round(v.weight, 4)}
+                for v in verified
+                if v.node_id in {p.episode.memory_id for p in picked}
+            ],
+            "serialization": [
+                {"memory_id": i.memory_id, "rank": i.rank,
+                 "component": i.component, "depth": i.depth}
+                for i in ordered.items
+            ],
+            "timings_ms": dict(timings),
+        }
+        if len(selection.nodes) >= fcfg.max_exact_subsets:
+            # The proposal hit the exact-refinement ceiling: the returned forest
+            # is still valid, but it is the frozen proposal rather than the exact
+            # optimum over all subsets. Say so instead of implying optimality.
+            report["degraded"] = "proposal_at_exact_ceiling"
+        return picked, report
 
     # ══ fast path ══════════════════════════════════════════════════════
     def _fast_path(
@@ -612,6 +760,64 @@ class Retriever:
 
 
 # ── utilities ───────────────────────────────────────────────────────────
+
+
+def _without_nodes(graph: "CandidateGraph", drop: set[str]) -> "CandidateGraph":
+    """A view of the candidate graph with some nodes removed.
+
+    Used after redundancy suppression: the relations are re-verified against the
+    surviving pool, because an edge to a dropped restatement must not be able to
+    adopt anything on its behalf.
+    """
+    if not drop:
+        return graph
+    trimmed = CandidateGraph()
+    trimmed.nodes = {mid: n for mid, n in graph.nodes.items() if mid not in drop}
+    trimmed.seeds = [mid for mid in graph.seeds if mid not in drop]
+    trimmed.edges = [
+        e for e in graph.edges if e.a not in drop and e.b not in drop
+    ]
+    trimmed.truncated = graph.truncated
+    trimmed.timed_out = graph.timed_out
+    trimmed.timings_ms = dict(graph.timings_ms)
+    return trimmed
+
+
+def _pool_hits(graph: "CandidateGraph", episodic: EpisodicMemory) -> list[EpisodeHit]:
+    """Candidate-graph nodes as ``EpisodeHit`` records with live retention.
+
+    Seeds already carry a real similarity; expanded nodes have none, which is
+    correct -- they were reached by structure. Retention is computed here rather
+    than copied from the seed query so a structurally-reached memory is scored on
+    the same decay basis as everything else.
+    """
+    now = episodic._now() if hasattr(episodic, "_now") else None
+    out: list[EpisodeHit] = []
+    for node in graph.ordered_nodes():
+        episode = node.episode
+        if episode is None:
+            continue
+        try:
+            ret = episodic.compute(episode, now)
+            retention = ret.retention
+        except Exception:  # noqa: BLE001 - decay is advisory for selection
+            retention = 0.0
+        out.append(
+            EpisodeHit(
+                episode=episode,
+                similarity=node.similarity,
+                retention=retention,
+                # ``score`` keeps its L2 meaning so a legacy consumer comparing
+                # the two paths sees the same field. The forest's own value is
+                # ``utility``, set from the serialization.
+                score=node.similarity
+                * (
+                    episodic.cfg.retention_floor
+                    + (1.0 - episodic.cfg.retention_floor) * retention
+                ),
+            )
+        )
+    return out
 
 
 def rrf_fuse(

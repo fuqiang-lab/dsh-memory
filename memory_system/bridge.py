@@ -959,10 +959,18 @@ def cmd_memory_remember(memory: MemorySystem, payload: dict[str, Any]) -> dict[s
 
 @command("memory.recall")
 def cmd_memory_recall(memory: MemorySystem, payload: dict[str, Any]) -> dict[str, Any]:
+    """Recall as an evidence forest (default) or the legacy top-K baseline.
+
+    ``legacy_topk=true`` is the only way to get the old rerank-and-cut
+    behaviour; it exists so the two selectors can be compared on one store.
+    Every forest knob is read from the payload so a caller (or an experiment)
+    can change the budget without editing config.
+    """
     project = _project(payload)
     query = str(payload.get("query") or "").strip()
     if not query:
         raise BridgeError("bad_request", "query is required")
+    forest_flag = payload.get("forest")
     result = memory.recall(
         query,
         project_id=project,
@@ -971,6 +979,13 @@ def cmd_memory_recall(memory: MemorySystem, payload: dict[str, Any]) -> dict[str
         k_l3=_limit(payload, "k_l3", 8, 40),
         include_dormant=_bool(payload.get("include_dormant")),
         as_of=str(payload["as_of"]) if payload.get("as_of") else None,
+        # Absent means "use the system default", which is the forest. Passing
+        # False here unconditionally is what silently disabled the selector.
+        forest=None if forest_flag is None else _bool(forest_flag),
+        legacy_topk=_bool(payload.get("legacy_topk")),
+        forest_k=_limit(payload, "forest_k", 10, 40)
+        if payload.get("forest_k") is not None
+        else None,
     )
     return {"result": _jsonable(result.to_dict()), "project_id": project}
 
