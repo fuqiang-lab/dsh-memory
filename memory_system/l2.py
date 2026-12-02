@@ -160,6 +160,16 @@ class EpisodeHit:
     stability_hours: float = 0.0
     matched_terms: list[str] = field(default_factory=list)
     rank: int = 0
+    # ── forest provenance (GraphMemix §3.5; empty on the legacy top-K path) ──
+    # ``utility`` is p_i(q), the value the selector actually maximised. It is
+    # distinct from ``score``: the latter is L2's similarity×retention ranking
+    # signal, which is what the forest *replaces*, and keeping both lets a caller
+    # see why a memory ranked low yet was selected.
+    utility: float = 0.0
+    component: int = 0
+    depth: int = 0
+    via_anchor: str | None = None
+    via_role: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -178,6 +188,11 @@ class EpisodeHit:
             "last_access": self.episode.last_access,
             "access_count": self.episode.access_count,
             "anchor_id": self.episode.anchor_id,
+            "utility": round(self.utility, 6),
+            "component": self.component,
+            "depth": self.depth,
+            "via_anchor": self.via_anchor,
+            "via_role": self.via_role,
         }
 
 
@@ -708,6 +723,14 @@ class EpisodicMemory:
             r = float(row["rank"])
             # best rank -> ~0.9, worst -> ~0.45. Lexical hits are strong signals
             # for exact-term queries, so the floor is deliberately high.
+            #
+            # When the batch is flat (``span == 0``) every hit lands on the top
+            # value. That is intentionally left alone: a real semantic embedder
+            # supplies the spread this view lacks, and the ``max()`` merge in
+            # :meth:`search` would then be the only thing deciding order. Do not
+            # "fix" the flat case here to compensate for a degraded ``hash``
+            # embedder -- that trades a correct strong-lexical signal for a
+            # ranking the vector view cannot actually provide.
             norm = 0.9 - (0.45 * ((r - best) / span) if span > 0 else 0.0)
             out.append((row["memory_id"], norm))
         return out

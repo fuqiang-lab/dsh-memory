@@ -226,6 +226,104 @@ class L4Config:
 
 
 @dataclass(slots=True)
+class ForestConfig:
+    """Query-aware evidence forest (GraphMemix §3.3-§3.5).
+
+    Recall selects an evidence *forest* -- a node set plus a trusted edge set --
+    instead of cutting a re-ranked list at top-K. The knobs are grouped by the
+    paper's stage so a reader can map each one back to a section.
+
+    Naming: ``L`` seeds, ``H`` hops, ``M`` candidates, ``K`` reader budget, and
+    ``kappa``/``lam``/``alpha``/``tau``/``delta`` as in Eqs. 6, 9, 11. The
+    ``*_s`` suffix marks wall-clock guards that the paper has no equivalent of
+    (it reports offline cost; recall here must answer inside a tool call).
+    """
+
+    # ── §3.3 candidate graph: bounded so nothing downstream scales with the store
+    # Seeds per view. The paper uses L=24 over fused multi-view retrieval.
+    seed_l: int = 24
+    # Expansion hops from the seed set. H=1 in the paper: context local to an
+    # anchor, not a walk across the whole graph.
+    expand_h: int = 1
+    # Hard cap on the candidate pool. The pooled selector's cost is
+    # O(M^2) for the relation pass and the exact refinement is bounded
+    # separately, so this is the one number that must not grow with the store.
+    candidate_m: int = 48
+    # Mutual k-NN size for semantic edges (paper: k=8).
+    knn_k: int = 8
+    # Cosine below which a semantic edge is not worth recording.
+    knn_min_similarity: float = 0.35
+    # Wall-clock ceiling for graph construction. Seeds are cheap; expansion is
+    # the part that could balloon on a dense link graph.
+    graph_timeout_ms: int = 250
+
+    # ── §3.4 evidence utility
+    # p_i = sigmoid(tau * [alpha * s_i + (1-alpha) * v_i - delta])
+    #
+    # These three are not free parameters: they must place an *expanded* node
+    # (s_i = 0, v_i = floor) strictly below kappa, or the forest loses its
+    # accounting. Measured with alpha=0.65, floor=0.35, tau=6, delta=0.55:
+    #
+    #     expanded (s=0.0) -> p 0.071     alone it is dropped by the objective
+    #     seed      (s=0.5) -> p 0.426
+    #     seed      (s=0.7) -> p 0.711
+    #     seed      (s=0.9) -> p 0.891     usable on its own
+    #
+    # delta alone cannot do it (the shifted point is always above 0.5), so the
+    # separation has to come from tau as well: kappa=0.12 is a *score* threshold
+    # that sits above the "reached only by structure" band by construction.
+    alpha: float = 0.65  # weight on retrieval similarity vs verifier support
+    tau: float = 6.0     # scale: turns a [0,1] blend into a discriminating score
+    delta: float = 0.55  # offset: what counts as "barely relevant" -> p ~ 0.5
+    # Structural stand-in for the LLM node verifier. When a real verifier is
+    # injected its score replaces ``v_i``; this floor is what a memory with no
+    # independent signal is worth.
+    structural_support_floor: float = 0.35
+    # Upper bound on an *expanded* node's support (``evidence.anchor_support``).
+    #
+    # An expanded node must not clear κ on its own, or it stops being context and
+    # becomes an independent chain that costs its anchor a slot -- measured as a
+    # recovered memory arriving with ``edges: []`` and its anchor missing. With
+    # ``p = σ(τ[α·s + (1−α)·v − δ])`` and ``s = 0``, the largest ``v`` that keeps
+    # ``p < κ = 0.12`` is 0.6227; 0.62 is that bound rounded down, leaving a
+    # margin. Keep ``floor < ceiling``: the pair defines the band expansions are
+    # scored in, and collapsing it re-flattens every expanded node to one value.
+    anchor_support_ceiling: float = 0.62
+
+    # ── §3.4 role gating (ECV substitute)
+    # Two memories this similar say the same thing: ``redundant``, no
+    # structural credit. Chosen above L2's own dedup_similarity (0.95) since a
+    # legitimate clarification can restate most of an anchor.
+    redundant_similarity: float = 0.82
+    # Below this similarity a neighbour is not "about the same thing" and earns
+    # no `clarification`/`corroboration` role.
+    relevant_similarity: float = 0.30
+    # Reliability ceilings per schema kind (paper: w_schema). These are the
+    # SAME numbers ``links.WEIGHTS`` uses, duplicated here as the forest's own
+    # ceiling so tuning link writing cannot silently retune selection.
+    schema_ceiling_same_session: float = 0.9
+    schema_ceiling_consecutive: float = 0.5
+    schema_ceiling_semantic: float = 0.7
+
+    # ── §3.5 objective
+    # kappa = cost of opening an independent evidence chain. The paper uses
+    # 0.2 for the fixed-K proposal and 0.12 for the exact refinement; both are
+    # kept because the two stages play different roles.
+    kappa_prop: float = 0.2
+    kappa: float = 0.12
+    lam: float = 0.1
+    # 2^N subset enumeration cap inside the frozen proposal. Above this the
+    # solver reports degraded rather than silently approximating.
+    max_exact_subsets: int = 16
+
+    # ── serialization / reader budget
+    # The selection is bounded by the objective, not by this number; the budget
+    # only limits what is *serialized* for the reader.
+    reader_budget_tokens: int = 2000
+    reader_max_items: int = 16
+
+
+@dataclass(slots=True)
 class MaintenanceConfig:
     """Background cadence, expressed as attempts per `Maintenance.run_once`."""
 
@@ -241,6 +339,7 @@ class MemoryConfig:
     lexical: LexicalConfig = field(default_factory=LexicalConfig)
     l2: L2Config = field(default_factory=L2Config)
     l3: L3Config = field(default_factory=L3Config)
+    forest: ForestConfig = field(default_factory=ForestConfig)
     l4: L4Config = field(default_factory=L4Config)
     maintenance: MaintenanceConfig = field(default_factory=MaintenanceConfig)
     # Scope weights: project rows are twice as expensive to share across projects.

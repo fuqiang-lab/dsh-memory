@@ -238,18 +238,70 @@ def select(
     relation_list = [r for r in relations if r.a in by_id and r.b in by_id and r.trusted()]
     k = max(1, min(k, len(candidates)))
 
-    # ── stage 1: fixed-K proposal, deterministic 1-swap search ──────────
+    # ── stage 0: edge-aware initial proposal ───────────────────────────
+    #
+    # Starting from the top-k by utility alone is unsound once edges matter.
+    # In this system a verified edge almost always joins a *seed* (high
+    # utility, matched the query) to an *expanded* node (low utility, reached
+    # by structure). The top-k by utility is therefore all seeds -- a node set
+    # with no edge inside it, so ``evaluate`` sees an empty forest and the
+    # 1-swap search has nothing to improve toward. Measured on the live store:
+    # 28 verified edges, 0 of them inside the top-8 proposal, so the forest
+    # returned 8 isolated memories and never engaged.
+    #
+    # The paper's node verifier rarely produces this shape because it scores
+    # every candidate on one listwise pass; here utility is separated by *how a
+    # node was found*, so seeds dominate and a top-k cut sees no edges at all.
+    # Stage 0 therefore widens the proposal to the strongest anchors **and their
+    # best edge partners**. Stage 1 still starts from the top-k *anchors* -- the
+    # partners enter only if a swap improves the objective, which is what keeps
+    # the fixed-cardinality local optimum honest -- but they are now reachable at
+    # all. With spare capacity that is exactly what builds chains: 6 anchors and
+    # 6 partners at k=10 selects 5 edges over 5 components, where a top-k
+    # proposal would have produced 10 isolated anchors.
+    #
+    # The partners are cheap to add (their own utility is below kappa) and the
+    # exact refinement in stage 2 keeps one only if its edge actually pays for it.
     ranked = sorted(candidates, key=lambda c: (-c.utility, c.id))
-    current = [c.id for c in ranked[:k]]
+    seed_ids = [c.id for c in ranked[:k]]
+    proposal_ids = list(seed_ids)
+    # Partners of the best edges incident to each seed, by structural gain.
+    by_node: dict[str, list[Relation]] = {}
+    for relation in relation_list:
+        by_node.setdefault(relation.a, []).append(relation)
+        by_node.setdefault(relation.b, []).append(relation)
+    for memory_id in seed_ids:
+        partners = [
+            r for r in by_node.get(memory_id, ())
+            if (r.b if r.a == memory_id else r.a) not in proposal_ids
+            and r.gain(kappa, lam) > 0.0
+        ]
+        partners.sort(key=lambda r: (-r.gain(kappa, lam), r.a, r.b))
+        for relation in partners:
+            other = relation.b if relation.a == memory_id else relation.a
+            if other in proposal_ids:
+                continue
+            if len(proposal_ids) >= MAX_EXACT_SUBSETS:
+                break
+            proposal_ids.append(other)
+
+    # ── stage 1: fixed-cardinality 1-swap search over that proposal ─────
+    #
+    # The search operates inside the seeded proposal rather than the whole pool:
+    # the pool can be 48 nodes, and admitting arbitrary entrants would let a
+    # swap pick up an unlinked node whose utility is merely high. Entrants are
+    # therefore drawn from the proposal, and ``k`` bounds the set size.
+    proposal_pool = [mid for mid in proposal_ids if mid in by_id]
+    current = [mid for mid in proposal_pool[:k]]
     best = evaluate(current, relation_list, candidates=by_id, kappa=kappa, lam=lam)
 
     improved = True
     guard = 0
-    max_passes = 4 * len(candidates) + 8
+    max_passes = 4 * len(proposal_pool) + 8
     while improved and guard < max_passes:
         improved = False
         guard += 1
-        outside = [c.id for c in ranked if c.id not in current]
+        outside = [mid for mid in proposal_pool if mid not in current]
         for victim in current:
             for entrant in outside:
                 trial = [n for n in current if n != victim] + [entrant]
