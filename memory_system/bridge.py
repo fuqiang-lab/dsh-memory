@@ -641,6 +641,70 @@ def _settings_payload(settings: SummarySettings) -> dict[str, Any]:
     }
 
 
+# ── forgetting speed ────────────────────────────────────────────────────
+
+
+@command("forget.get")
+def cmd_forget_get(memory: MemorySystem, payload: dict[str, Any]) -> dict[str, Any]:
+    """Read the forgetting speed and what it implies for one memory.
+
+    The retention figures are included because "15 days" is abstract: a caller
+    asking what the setting *means* needs to see that importance 0.5 survives
+    ~7.5 days of silence to reach the active threshold.
+    """
+    from . import forgetting
+
+    settings = forgetting.read_days(memory.store)
+    return {
+        "forgetting": settings.to_dict(),
+        "examples": _retention_examples(settings.days),
+    }
+
+
+@command("forget.set")
+def cmd_forget_set(memory: MemorySystem, payload: dict[str, Any]) -> dict[str, Any]:
+    """Persist a new forgetting speed (days), or reset with ``reset=True``."""
+    from . import forgetting
+
+    if _bool(payload.get("reset")):
+        settings = forgetting.clear_days(memory.store)
+    else:
+        settings = forgetting.write_days(memory.store, payload.get("days"))
+    # The running instance keeps the value it opened with: changing the decay
+    # constant mid-process would make two rows written a minute apart obey
+    # different clocks, so the new speed applies from the next open. Say so
+    # rather than pretending the live object was updated.
+    effective = memory.config.l2.base_stability_hours / forgetting.HOURS_PER_DAY
+    return {
+        "forgetting": settings.to_dict(),
+        "applies_to": "next_open",
+        "active_days": round(effective, 3),
+        "restart_required": abs(effective - settings.days) > 1e-9,
+    }
+
+
+def _retention_examples(days: float, *, hours_per_day: float = 24.0) -> list[dict[str, Any]]:
+    """How long memories of a few importances stay ``active`` / ``dormant``.
+
+    ``R = exp(-t/S)`` with ``S = days*24 * importance``; solving for the
+    thresholds gives ``t = -S * ln(threshold)``. These are the numbers a user is
+    actually choosing between, so the settings page can show them.
+    """
+    import math
+
+    out = []
+    for importance in (0.3, 0.5, 0.8, 1.0):
+        stability = days * hours_per_day * importance
+        out.append(
+            {
+                "importance": importance,
+                "active_days": round(-stability * math.log(0.30) / 24.0, 1),
+                "dormant_days": round(-stability * math.log(0.05) / 24.0, 1),
+            }
+        )
+    return out
+
+
 # ── profile ─────────────────────────────────────────────────────────────
 
 

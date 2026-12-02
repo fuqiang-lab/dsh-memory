@@ -103,10 +103,21 @@ class L2Config:
     """Episodic memory: exponential forgetting with access reinforcement."""
 
     # S = base_stability_hours * importance * (1 + beta * ln(1 + access_count))
-    base_stability_hours: float = 24.0
+    #
+    # 360 h = 15 days. It was 24 h, which made a memory of importance 0.72 fade
+    # out of ``active`` after ~17 h without an access and reach ``archived`` in
+    # ~4 days. On a real store that archived 95.4% of 1213 memories (1157
+    # archived / 17 active): recall excludes archived rows by default, so the
+    # memory system looked empty while the data was all still there. A
+    # fortnight-plus horizon matches how long a work thread stays relevant.
+    #
+    # This value is the *default*; ``forgetting.stability_days`` in ``meta``
+    # overrides it at open (see ``MemorySystem._apply_forgetting_override``) so
+    # the settings page can change it without a restart or a config edit.
+    base_stability_hours: float = 360.0
     beta: float = 0.5
     # Retention of a freshly written memory at importance 1.0, access 0:
-    # exp(-0/24) = 1.0; at 24h it is exp(-1) ≈ 0.368.
+    # exp(-0/360) = 1.0; at 360h it is exp(-1) ≈ 0.368.
     active_threshold: float = 0.30
     dormant_threshold: float = 0.05
     # final_score = similarity * (floor + (1 - floor) * retention)

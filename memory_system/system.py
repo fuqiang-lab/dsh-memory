@@ -23,6 +23,7 @@ from typing import Any, Iterable, Literal, Sequence
 
 from .anchors import Anchor, AnchorRegistry
 from .cache import EmbeddingCache
+from . import forgetting
 from .config import L2Config, L3Config, L4Config, MemoryConfig
 from .embedding import EmbeddingProvider, ProbeResult, build_checked_provider, build_provider
 from .errors import MemoryError, NotFoundError, ValidationError
@@ -105,6 +106,14 @@ class MemorySystem:
             self.store.set_meta("embedding_fingerprint", provider.fingerprint)
         # Move first-call costs (CJK segmenter dictionary) to open time.
         self.tokenizer_ready = prewarm(self.config.lexical.tokenizer)
+
+        # A stored forgetting speed wins over the code default, and has to be
+        # applied *before* the layers are built: each holds its own reference to
+        # ``config.l2``, so patching afterwards would leave EpisodicMemory and
+        # Maintenance on the old constant.
+        self.forgetting = forgetting.read_days(self.store)
+        if self.forgetting.days * forgetting.HOURS_PER_DAY != self.config.l2.base_stability_hours:
+            self.config = forgetting.apply(self.config, self.forgetting.days)
 
         self.anchors = AnchorRegistry(self.store)
         self.l2 = EpisodicMemory(self.store, self.config, self.embeddings, embedding_cache=self.embeddings)
@@ -393,6 +402,7 @@ class MemorySystem:
         include_dormant: bool = False,
         as_of: str | None = None,
         explain: bool = False,
+        forest: bool = False,
     ) -> SearchResult:
         options = SearchOptions(
             project_ids=[project_id],
@@ -402,6 +412,7 @@ class MemorySystem:
             include_dormant=include_dormant,
             as_of=as_of,
             explain=explain,
+            forest=forest,
         )
         return self.retriever.search(query, options)
 

@@ -1912,6 +1912,20 @@ export function apply(ctx, rawConfig) {
       return await call('instruction.read', {})
     })
 
+    // Forgetting speed. Its own route rather than a key on `/settings`: the
+    // setting is not a digest-summary budget, it is the decay constant for the
+    // whole store, and the answer the page needs back (`applies_to`,
+    // `restart_required`, the retention table) is bigger than a settings echo.
+    route('/dsh-memory/forgetting', async (body) => {
+      if (body?.days !== undefined || body?.reset === true) {
+        return await call('forget.set', {
+          days: body?.days,
+          reset: body?.reset === true ? true : undefined,
+        })
+      }
+      return await call('forget.get', {})
+    })
+
     route('/dsh-memory/digest', async (body) => {
       switch (body?.action) {
         case 'generate': {

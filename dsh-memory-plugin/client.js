@@ -79,6 +79,24 @@ window.__ModuleLoader__.load({
       "length.current": "当前预算：{n} 字（约 {tokens} tokens）",
       "length.saved": "摘要长度已保存",
       "length.unit": "字",
+      "forget.title": "遗忘速度",
+      "forget.hint": "一条记忆多久不被人用到，就会淡出检索。这里的数字越慢，记忆保留得越久。改完从下次启动生效。",
+      "forget.days": "{n} 天",
+      "forget.unit": "天",
+      "forget.current": "当前：{n} 天（默认 {d} 天）",
+      "forget.overridden": "已自定义",
+      "forget.default": "使用默认值",
+      "forget.reset": "恢复默认",
+      "forget.saved": "遗忘速度已保存，下次启动生效",
+      "forget.nextOpen": "已保存，重启 DSH 后按新速度计算",
+      "forget.activeNow": "已是当前生效速度",
+      "forget.appliesTo": "生效时机",
+      "forget.retention": "实际含义（从最后一次用到算起）",
+      "forget.retentionHead": "重要度",
+      "forget.retentionActive": "仍可检索",
+      "forget.retentionDormant": "彻底淡出",
+      "forget.retentionRow": "重要度 {i} 的记忆：约 {a} 天后不再主动检索，约 {d} 天后彻底淡出",
+      "forget.loadFailed": "读取遗忘速度失败：{message}",
       "profile.title": "用户画像",
       "profile.hint": "用户的介绍：偏好、习惯、技术栈、沟通方式等。",
       "profile.placeholder": "例如：\n- 中文回答，代码注释用中文\n- 主要写 TypeScript 与 Python\n- 喜欢先给结论再展开",
@@ -248,6 +266,24 @@ window.__ModuleLoader__.load({
       "length.current": "Current budget: {n} chars (about {tokens} tokens)",
       "length.saved": "Digest length saved",
       "length.unit": "chars",
+      "forget.title": "Forgetting speed",
+      "forget.hint": "How long a memory goes unused before it fades out of retrieval. Larger numbers keep memories around longer. A change takes effect the next time DSH starts.",
+      "forget.days": "{n} days",
+      "forget.unit": "days",
+      "forget.current": "Current: {n} days (default {d} days)",
+      "forget.overridden": "customised",
+      "forget.default": "Using the default",
+      "forget.reset": "Restore default",
+      "forget.saved": "Forgetting speed saved; it applies on the next start",
+      "forget.nextOpen": "Saved. DSH will use the new speed once restarted",
+      "forget.activeNow": "This is the speed in effect now",
+      "forget.appliesTo": "Takes effect",
+      "forget.retention": "What it means (measured from the last access)",
+      "forget.retentionHead": "Importance",
+      "forget.retentionActive": "Still retrievable",
+      "forget.retentionDormant": "Fully faded",
+      "forget.retentionRow": "Importance {i}: about {a} days before it stops being retrieved proactively, about {d} days before it fades out entirely",
+      "forget.loadFailed": "Could not read the forgetting speed: {message}",
       "profile.title": "User profile",
       "profile.hint": "An introduction to the user: preferences, habits, stack, communication style, and so on.",
       "profile.placeholder": "For example:\n- Answer in Chinese, comment code in Chinese\n- Mostly TypeScript and Python\n- Prefer the conclusion first, then the detail",
@@ -375,6 +411,7 @@ window.__ModuleLoader__.load({
     const ROUTE_STATUS = '/dsh-memory/status'
     const ROUTE_TOKEN = '/dsh-memory/token'
     const ROUTE_SETTINGS = '/dsh-memory/settings'
+    const ROUTE_FORGETTING = '/dsh-memory/forgetting'
     const ROUTE_PROFILE = '/dsh-memory/profile'
     const ROUTE_INSTRUCTION = '/dsh-memory/instruction'
     const ROUTE_DIGEST = '/dsh-memory/digest'
@@ -776,6 +813,18 @@ window.__ModuleLoader__.load({
       // a drag never writes; the debounced effect below commits on settle.
       const [savedLength, setSavedLength] = useState(1000)
 
+      // forgetting speed
+      // `forgetting` is the server's own description of the setting (bounds,
+      // default, whether an override is stored, and what each importance level
+      // actually gets in days). Nothing here is derived on the client: "15
+      // days" means nothing without the retention table beside it, and the
+      // arithmetic belongs on the side that owns the decay model.
+      const [forgetting, setForgetting] = useState(null)
+      const [forgetDays, setForgetDays] = useState(15)
+      const [savedForgetDays, setSavedForgetDays] = useState(15)
+      const [savingForgetting, setSavingForgetting] = useState(false)
+      const [forgetNote, setForgetNote] = useState(null)
+
       // profile
       // `saved` mirrors what the server last confirmed, so the debounce below
       // can tell an edit from an echo. There is no Save button: the textarea
@@ -869,12 +918,27 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      const loadForgetting = React.useCallback(async () => {
+        try {
+          const result = await api(ROUTE_FORGETTING, {})
+          const current = result?.forgetting ?? null
+          setForgetting({ ...current, examples: result?.examples ?? [] })
+          if (typeof current?.days === 'number') {
+            setForgetDays(current.days)
+            setSavedForgetDays(current.days)
+          }
+        } catch (error) {
+          setForgetNote({ kind: 'error', text: t('forget.loadFailed', { message: error.message }) })
+        }
+      }, [])
+
       React.useEffect(() => {
         void loadStatus()
         void loadProfile()
         void loadInstruction()
+        void loadForgetting()
         void loadDigest()
-      }, [loadStatus, loadProfile, loadInstruction, loadDigest])
+      }, [loadStatus, loadProfile, loadInstruction, loadForgetting, loadDigest])
 
       // Debounced commit: once the slider settles on a new preset for a beat,
       // write it. A range input fires `onChange` on every step, so writing
@@ -898,6 +962,24 @@ window.__ModuleLoader__.load({
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [length])
 
+      // Same debounce shape for the forgetting speed. The window is longer
+      // (700 ms) because dragging the rail across the whole 1–365 range fires
+      // far more steps than the digest slider does, and each write is a `meta`
+      // row, not a widget preference.
+      const savedForgetRef = React.useRef(savedForgetDays)
+      savedForgetRef.current = savedForgetDays
+      const forgetDaysRef = React.useRef(forgetDays)
+      forgetDaysRef.current = forgetDays
+
+      React.useEffect(() => {
+        if (typeof forgetDays !== 'number' || forgetDays === savedForgetRef.current) return undefined
+        const timer = setTimeout(() => {
+          if (forgetDaysRef.current !== savedForgetRef.current) void saveForgetting(forgetDaysRef.current)
+        }, 700)
+        return () => clearTimeout(timer)
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [forgetDays])
+
       // Flush a pending change if the page unmounts before the timer fires.
       // The component is going away, so this deliberately skips React state:
       // calling setState on an unmounted tree is a no-op warning, and there is
@@ -914,6 +996,32 @@ window.__ModuleLoader__.load({
               keepalive: true,
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ length: pending }),
+            })
+          } catch {
+            // Best effort: the next load reconciles from the server.
+          }
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [])
+
+      // Same keepalive flush for a forgetting speed the user dragged and then
+      // navigated away from. It sends the token because this route requires it
+      // — a keepalive POST without one would simply lose the write.
+      React.useEffect(() => {
+        return () => {
+          const pendingDays = forgetDaysRef.current
+          if (pendingDays === savedForgetRef.current) return
+          try {
+            void fetch(ROUTE_FORGETTING, {
+              method: 'POST',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              keepalive: true,
+              headers: {
+                'content-type': 'application/json',
+                'x-dsh-memory-token': tokenRef.current ?? '',
+              },
+              body: JSON.stringify({ days: pendingDays }),
             })
           } catch {
             // Best effort: the next load reconciles from the server.
@@ -1033,6 +1141,41 @@ window.__ModuleLoader__.load({
           setLengthNote({ kind: 'error', text: t('errors.saveFailed', { message: error.message }) })
         } finally {
           setSavingLength(false)
+        }
+      }
+
+      /**
+       * Persist the forgetting speed.
+       *
+       * `nextDays` of `null` means "drop the override, go back to the code
+       * default" — a different request from writing 15, because writing 15
+       * pins today's default even after it changes.
+       * @param {number|null} nextDays - days, or null to reset.
+       */
+      async function saveForgetting(nextDays) {
+        setSavingForgetting(true)
+        setForgetNote(null)
+        try {
+          const result =
+            nextDays === null
+              ? await api(ROUTE_FORGETTING, { reset: true })
+              : await api(ROUTE_FORGETTING, { days: nextDays })
+          const current = result?.forgetting ?? null
+          if (current) setForgetting((prev) => ({ ...prev, ...current }))
+          if (typeof current?.days === 'number') {
+            setForgetDays(current.days)
+            setSavedForgetDays(current.days)
+          }
+          // The running process keeps the constant it opened with, so a save
+          // that does not match the live value is honestly not in effect yet.
+          setForgetNote({
+            kind: result?.restart_required ? 'warn' : 'ok',
+            text: result?.restart_required ? t('forget.nextOpen') : t('forget.activeNow'),
+          })
+        } catch (error) {
+          setForgetNote({ kind: 'error', text: t('errors.saveFailed', { message: error.message }) })
+        } finally {
+          setSavingForgetting(false)
         }
       }
 
@@ -1387,6 +1530,102 @@ window.__ModuleLoader__.load({
               savingLength ? t('common.saving') : lengthNote?.text,
             ),
           ),
+
+          // ── forgetting speed ───────────────────────────────────────────
+          (() => {
+            // The server owns the bounds and the retention table; when the
+            // first load has not landed yet there is nothing honest to draw,
+            // so the card waits instead of showing a guessed 15.
+            if (!forgetting) {
+              return h(
+                'section',
+                { className: 'mem-card' },
+                h('header', null, h('h3', { className: 'mem-title' }, t('forget.title'))),
+                h(Note, { kind: forgetNote?.kind }, forgetNote?.text ?? t('common.saving')),
+              )
+            }
+            const minDays = forgetting.min_days ?? 1
+            const maxDays = forgetting.max_days ?? 365
+            const defaultDays = forgetting.default_days ?? 15
+            const examples = forgetting.examples ?? []
+            return h(
+              'section',
+              { className: 'mem-card' },
+              h(
+                'header',
+                null,
+                h('h3', { className: 'mem-title' }, t('forget.title')),
+                // Whether this is a stored override or the built-in default is
+                // the one piece of provenance the number alone cannot carry.
+                h(
+                  'span',
+                  { className: forgetting.overridden ? 'mem-chip mem-chip-ok' : 'mem-chip' },
+                  forgetting.overridden ? t('forget.overridden') : t('forget.default'),
+                ),
+              ),
+              h('p', { className: 'mem-hint' }, t('forget.hint')),
+              h(
+                'div',
+                { className: 'mem-row' },
+                h('input', {
+                  className: 'mem-range',
+                  type: 'range',
+                  min: minDays,
+                  max: maxDays,
+                  step: 1,
+                  value: forgetDays,
+                  disabled: savingForgetting,
+                  onChange: (event) => {
+                    setForgetDays(Number(event.target.value))
+                    setForgetNote(null)
+                  },
+                  title: t('forget.days', { n: forgetDays }),
+                  'aria-label': t('forget.title'),
+                  'aria-valuetext': t('forget.days', { n: forgetDays }),
+                }),
+                h('span', { className: 'mem-rail-unit' }, t('forget.unit')),
+                h('span', { className: 'mem-spacer' }),
+                // Reset is distinct from dragging to 15: it drops the override
+                // so a later change to the code default follows through.
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'mem-btn',
+                    disabled: savingForgetting || !forgetting.overridden,
+                    onClick: () => void saveForgetting(null),
+                  },
+                  t('forget.reset'),
+                ),
+              ),
+              h('span', { className: 'mem-length-current' }, t('forget.current', {
+                n: forgetDays,
+                d: defaultDays,
+              })),
+              examples.length > 0
+                ? h(
+                    'div',
+                    null,
+                    h('p', { className: 'mem-hint' }, t('forget.retention')),
+                    h(
+                      'dl',
+                      { className: 'mem-kv' },
+                      h('dt', null, t('forget.retentionHead')),
+                      h('dd', null, `${t('forget.retentionActive')} / ${t('forget.retentionDormant')}`),
+                      ...examples.flatMap((row) => [
+                        h('dt', { key: `i-${row.importance}` }, String(row.importance)),
+                        h('dd', { key: `d-${row.importance}` }, `${row.active_days} / ${row.dormant_days} ${t('forget.unit')}`),
+                      ]),
+                    ),
+                  )
+                : null,
+              h(
+                Note,
+                { kind: savingForgetting ? 'warn' : forgetNote?.kind },
+                savingForgetting ? t('common.saving') : forgetNote?.text,
+              ),
+            )
+          })(),
 
           // ── system instruction ─────────────────────────────────────────
           h(
