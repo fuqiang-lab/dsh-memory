@@ -111,7 +111,7 @@ session/disposed ──reviewSessionEnd─────▶ memory.remember(source
 | 用户给出项目约定 | 模型 | `rule_add` → 写 `<repo>/.agents/rules/<name>.md`（不写库、不进摘要） | 否（只写文件） |
 | 模型判断值得记 | 模型 | `memory_add` → L2 + L3 原子写 | 是 |
 | 模型判断做法可复用 | 模型 | `skill_create` → 写 `<repo>/.agents/skills/...`；用户同意后也可写 `~/.agents/skills/...` | 是（L2 审计记录） |
-| 检索 | 模型 | `memory_recall` → 融合排序并强化命中项 | 是（`access_count`） |
+| 检索 | 模型 | `memory_recall` → 证据森林选取并序列化；强化命中项 | 是（`access_count`） |
 | 审阅 | 模型 / 设置页 | `memory_search` / `memory.list` / `skill_list` | 否 |
 | 用户要求遗忘 | 模型 / 设置页 | 软归档 + `forgotten_at`；技能退役是把目录移进 `.retired/` | 部分（技能只动文件） |
 | 每 N 个 `step/start` | 插件 | 提示词追加记忆提醒 | 否 |
@@ -140,7 +140,7 @@ session/disposed ──reviewSessionEnd─────▶ memory.remember(source
 
 | 工具 | 作用 |
 |---|---|
-| `memory_recall` | 按问题做 L2+L3 混合检索，按相关度返回 |
+| `memory_recall` | 按问题做证据森林召回（L2 森林 + L3 事实），默认已启用；`legacy_topk` 可退回旧的 top-k 路径 |
 | `memory_search` | 按关键词 / 状态 / 类型列出条目，按时间分页，不按相关度排序 |
 | `memory_add` | 写入一条记忆，可附带结构化事实三元组 |
 | `memory_forget` | 把条目软归档，可恢复 |
@@ -217,15 +217,65 @@ score = similarity × (0.2 + 0.8 × R)
 
 ### 检索路径
 
-`memory_recall` 是启发式路由，不调用模型：
+召回**选的是一个“证据森林”，不是一份重排后的 top-K 列表**。这是 GraphMemix
+（`docs/论文.pdf`）的核心思想：把“选哪些记忆”建模成组合优化问题，边（记忆之间的关系）
+和节点一样是决策变量，因此一条与问题措辞不同、但能通过可信关系补全上下文的记忆，
+不会被相似度排序挤掉。
 
-1. 路由为 `point` / `relational` / `global` / `temporal`，只用于记录判定理由（`RoutePlan.reasons`），不改变执行路径。
-2. L2 必跑：向量 kNN + FTS5 词法命中，按 `similarity × (0.2 + 0.8 × retention)` 重排。
-3. L3 只做 fast path：实体种子 → 有界多跳扩展 → 路径打分。
-4. RRF 融合 L2 与 L3。
-5. 默认 2000 token 预算，优先裁 L2。
+```text
+1. 播种（§3.3）    多视图召回（向量 kNN ∪ FTS5），max 合并为 s_i(q)；
+                   取前 L=24 个作为种子
+2. 建候选图        种子 + H=1 跳扩展（l2_links 的同会话/相邻边 +
+                   池内互为 kNN 的语义边），硬上限 M=48 个候选
+3. 估计效用（§3.4）p_i = σ(τ[α·s_i + (1−α)·v_i − δ])；
+                   每条边按角色门控（new_fact / clarification / corroboration
+                   才产生正结构收益，redundant / conflict 不产生），
+                   w_e = w_ceiling · s_inc / s_max，c_e = −log w_e
+4. 解森林（§3.5）  max Σ(p_i−κ) + Σ_{e∈F} B_e，B_e = κ − λ·c_e
+                   两阶段：定 K 的 1-swap 提案 → 冻结提案内精确枚举子集
+5. 序列化（§A.5）  每个连通分量取效用最高的节点为根，按根效用排序分量，
+                   分量内 BFS —— 锚点总在它引出的上下文之前
+```
 
-> **deep path 已移除。** 它（PPR / 社区摘要 / 确定性重写）曾经只在 `mode="deep"` 时可达，而唯一的工具入口 `memory_recall` 从不传 mode，所以 PPR 产出的事实总是被丢弃；线上图谱也很稀疏（645 实体、331 边、平均度 1.03），多跳扩展本就没有去处。社区表 `l3_communities` 一并为空，一并删除。
+**为什么“取消 top-K”不等于“没有上限”。** 选择由目标函数决定（节点数与连通分量数随
+问题自适应），但下游读者仍有预算：`forest.reader_budget_tokens` / `reader_max_items`。
+同时精确子集枚举是 O(2^n)，所以提案规模必须小 —— `forest_k` 限制的是**提案**，
+不是最终能返回多少条。
+
+调用方给的 `limit`（`k_l2`）是**硬上限**：目标函数先决定哪些记忆算证据，再按序列化顺序
+裁到 `min(limit, reader_max_items)`，并优先整条链地裁（不会留下没有锚点的子节点）。
+被裁掉的条数记在 `forest.trimmed_by_budget` 里，与“合并重复”分开 —— 前者是证据但装不下，
+后者是本来就不算证据。这条约束是回归出来的：森林默认开启后 `k_l2` 一度只走 legacy 路径，
+`memory_search(limit=3)` 会返回 4 条。
+
+**没有 LLM 判定时的替代。** 论文的节点验证器与 ECV 是两次 listwise 模型调用；召回在
+工具调用路径上，不能每次等模型。所以默认用**已录制的结构化信号**替代：`v_i` 由多视图
+相似度（种子）或“锚点解释度”（仅由扩展到达的节点，见 `evidence.anchor_support`）给出，
+角色由链接类型 + 相似度差推出。
+`memory_system/evidence.py` 的 `ModelVerifier` 协议留了注入点，将来可以接宿主模型升级，
+而不改召回链路。
+
+关键常量（`config.ForestConfig`）由**可推导的约束**定，不是随手填的数：
+
+- `κ=0.12` 必须高于“纯结构到达”的节点效用上界（实测 0.1136 < κ），否则森林失去边记账的意义；
+- 一条边能否把节点“采纳”进已有链，条件化简后是 `p_x ≥ λ·c_e`（**κ 恰好抵消**），
+  见 `evidence.can_adopt`；
+- 因此 `corroboration` 的 `s_inc` 下限设 0.6 而不是 0.5：否则 `w=0.45`、`λ·c_e=0.0799`
+  超出纯结构节点的效用，会话链接会全部失效；
+- 扩展节点的支撑被夹在 `[structural_support_floor=0.35, anchor_support_ceiling=0.62]`
+  区间内。这个上界由 `p<κ` **反解**得到：给多了，子节点会自己过 κ、反把锚点挤掉（结果
+  `edges: []`）；给少了（例如只乘 `1−α`），所有扩展节点又被夹到同一个值、失去区分度。
+
+对比旧行为：`memory.recall` 传 `legacy_topk=true`（或 `forest=false`）走原来的
+重排取 top-k 路径，两条路径可在同一个库上 A/B。
+
+> **规模特性（实测 `tools/bench_forest_scale.py`）。** 库从 500 条长到 8000 条（16×），
+> 候选图构建耗时基本不变（~4–6 ms，因为池子被 `candidate_m` 钉死），召回总耗时从
+> 16 ms 增到 39 ms —— 增量全部来自播种阶段的向量 kNN（它随库增长，legacy 路径同样付：
+> 2.5 → 18 ms）。池内两两余弦用 numpy 加速（不可用时自动退回纯 Python，结果一致，有测试
+> 钉住两者相等）。这张表只证明**规模形状**，不证明召回质量：本机实际库走的是 `hash`
+> 退化向量，余弦无语义，森林在那种库上必然退化成按 id 取点。质量验证要用语义 provider
+> 构造“与 query 无关但与锚点同会话”的样本，看 `edges>0` 且 `via_anchor` 是否成立。
 
 `memory_search` 走列表接口：按 `created_at DESC`，默认排除 archived；`retention` 实时计算，但筛选用缓存的 `state`，所以可能出现“列表显示 active、实际已衰减到检索不到”的条目。这是两套视图，不是 bug。
 
@@ -342,8 +392,9 @@ Web profile 下注册 `/dsh-memory/*` 路由：
 ## 测试
 
 ```bash
-pytest                          # 298 项
+pytest                          # 425 项
 node dsh-memory-plugin/selfcheck.js   # 插件侧提示词装配与工具接线
+python tools/bench_forest_scale.py    # 森林召回的规模基准（500/2000/8000 条）
 ```
 
 ## 文档
