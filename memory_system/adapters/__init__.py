@@ -4,10 +4,11 @@ Per the brief, the DSH plugin is **not** designed here. What this package fixes
 is the seam, in the two directions DSH actually needs it:
 
 1. **What the memory system emits** — :class:`TurnContext`, a plain description
-   of one turn's L4 disclosure plus optional L2/L3 grounding. The adapter turns
-   that into a DSH ``user/message`` *injected context* (``agent.inject()``),
-   which DSH's session docs describe as a synthetic ``user-role`` message whose
-   ``source`` distinguishes it from the human prompt.
+   of one turn's L2/L3 grounding. The adapter turns that into a DSH
+   ``user/message`` *injected context* (``agent.inject()``), which DSH's session
+   docs describe as a synthetic ``user-role`` message whose ``source``
+   distinguishes it from the human prompt. Skills are not part of it: they are
+   files the host's own skill catalog discovers.
 
 2. **What the memory system consumes** — a small set of normalized events
    (``turn_start``, ``user_message``, ``tool_result``, ``turn_end``). The

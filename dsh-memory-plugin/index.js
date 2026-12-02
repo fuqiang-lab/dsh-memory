@@ -31,7 +31,6 @@ export const TOOL_NAMES = [
   'skill_create',
   'skill_list',
   'skill_get',
-  'skill_run',
   'skill_retire',
 ]
 
@@ -72,6 +71,15 @@ export const PROJECT_CONTEXT_REFRESH_MS = 15_000
  * the rules stay small enough that the full files remain the place for detail.
  */
 export const PROJECT_MEMORY_CHARS = 1200
+/**
+ * Budget for the undated lessons file, kept separate from the work excerpt.
+ *
+ * Lessons are the one part of the project record that answers "what went wrong
+ * last time" rather than "what did we do", and they are few: a shared budget
+ * with the day files would let a busy day push the lesson that would have
+ * prevented the repeat out of the prompt.
+ */
+export const PROJECT_LESSONS_CHARS = 1600
 export const PROJECT_RULES_CHARS = 2400
 export const PROJECT_RULES_MAX = 12
 export const PROJECT_RECENT_LIMIT = 8
@@ -1274,6 +1282,7 @@ export function apply(ctx, rawConfig) {
           const data = await call('project.context', {
             cwd,
             memory_chars: PROJECT_MEMORY_CHARS,
+            lessons_chars: PROJECT_LESSONS_CHARS,
             rule_chars: PROJECT_RULES_CHARS,
             max_rules: PROJECT_RULES_MAX,
             recent_limit: PROJECT_RECENT_LIMIT,
@@ -1388,10 +1397,17 @@ export function apply(ctx, rawConfig) {
      *
      * Rendered from what the bridge returned for this directory: the rules
      * first — they are constraints and must be read before the history — then
-     * the excerpt of the newest `.agents/memory/<YYYY-MM-DD>.md` day files,
-     * newest first. While no day file exists yet, the newest DB work lines
-     * stand in as a fallback; a project with neither emits nothing rather than
-     * spending resident tokens advertising emptiness.
+     * the lessons (`.agents/memory/LESSONS.md`, undated) and the excerpt of the
+     * newest `.agents/memory/<YYYY-MM-DD>.md` day files, newest first. While no
+     * day file exists yet, the newest DB work lines stand in as a fallback; a
+     * project with neither emits nothing rather than spending resident tokens
+     * advertising emptiness.
+     *
+     * Lessons and work stand apart on purpose: the day files say what was done,
+     * the lessons file says what to avoid, and interleaving them let a capped
+     * day excerpt push out the one line that would have stopped a repeat
+     * mistake. Lessons are cheap to keep resident — they are few, undated and
+     * do not age out with the day they were learned on.
      *
      * Each rule body is injected verbatim under one block heading. A rule file
      * starts with its own `# title`, so adding a per-rule heading here printed
@@ -1421,6 +1437,20 @@ export function apply(ctx, rawConfig) {
           }
         })
         if (data.rules_truncated) lines.push('- 还有规则未全部注入；完整目录见 `.agents/rules/`')
+        blocks.push(lines.join('\n'))
+      }
+      const lessons = data.lessons ?? {}
+      const hasLessons = Boolean(String(lessons.excerpt ?? '').trim())
+      if (lessons.exists && hasLessons) {
+        const lines = [
+          `**本项目经验教训**（来自 \`.agents/memory/LESSONS.md\`，不分日期，共 ${Number(lessons.count) || 0} 条）`,
+          String(lessons.excerpt),
+        ]
+        lines.push(
+          lessons.truncated
+            ? '- 更早的教训见 `.agents/memory/LESSONS.md` 全文'
+            : '- 完整教训见 `.agents/memory/LESSONS.md`',
+        )
         blocks.push(lines.join('\n'))
       }
       const memory = data.memory ?? {}
@@ -2074,10 +2104,10 @@ const ANCHOR_NO_SUMMARY = '（尚未生成全局摘要；可用 `memory_digest_g
  * `{{memory_anchor}}` is the Python-rendered memory-state block (digest size
  * and age, profile size, where the project record lives), and
  * `{{project_context}}` the project block: the rules from
- * `.agents/rules`, the excerpt of the newest `.agents/memory/<YYYY-MM-DD>.md`
- * day files, or — while no day file exists yet — this project's newest DB work
- * lines. Either half may be empty; an empty section is dropped before it
- * reaches the prompt.
+ * `.agents/rules`, the lessons from `.agents/memory/LESSONS.md`, the excerpt of
+ * the newest `.agents/memory/<YYYY-MM-DD>.md` day files, or — while no day file
+ * exists yet — this project's newest DB work lines. Any half may be empty; an
+ * empty section is dropped before it reaches the prompt.
  *
  * What a tool's own definition already says stays out of here: this block is
  * resident in every request and the full tool schemas ride along with it, so
@@ -2106,12 +2136,13 @@ const ANCHOR_HEADER = [
   '- 当你遇到有价值的经验、教训、决策与理由、操作规则、用户偏好等，总结成一句话，说清关键实体与结论（含文件、命令、项目名），调用 `memory_add` 存入记忆库。',
   '- 每条记忆尽量简洁、原子，复杂的事情拆成多条记忆。',
   '- 不存闲聊、代码里能直接读到的、一次性中间步骤，用户偏好照记原话。',
+  '- 踩坑得出的经验教训用 `event_type="postmortem"`：它进项目的 `.agents/memory/LESSONS.md`（不分日期，长期保留），下次会话开局就能看到。',
   '',
   '**记忆召回**：',
   '',
   '- 需要过往经验时，先用 `memory_recall`（按相关度）再回答，不要凭印象编造。',
   '- 换了说法的关键词用 `memory_search` 补，`state` 可查 dormant / archived，召回默认只给 active。',
-  '- 摘要与 `.agents/memory/<日期>.md` 只记工程动作，经验、决策、偏好、教训只在检索里。',
+  '- `.agents/memory/` 的分工：`<日期>.md` 只记当天做过的工作摘要；`LESSONS.md` 记全部经验教训（不分日期）。',
   '- 用户画像由用户自己维护。',
   '',
   '**项目规则**：',

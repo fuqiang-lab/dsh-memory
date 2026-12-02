@@ -8,9 +8,10 @@
  * 1. the heartbeat counts model steps (`step/start`), not user turns, and the
  *    reminder text says so;
  * 2. the anchor's project context is requested with the bridge budgets, shows
- *    `.agents/rules` in order, shows the `.agents/memory/<YYYY-MM-DD>.md` day
- *    excerpts (or the recent-work fallback while no day file exists), and stays
- *    out of an assembly that has no working directory;
+ *    `.agents/rules` in order, shows the `.agents/memory/LESSONS.md` lessons as
+ *    their own block, shows the `.agents/memory/<YYYY-MM-DD>.md` day excerpts
+ *    (or the recent-work fallback while no day file exists), and stays out of an
+ *    assembly that has no working directory;
  * 3. `rule_add` writes exactly one `.agents/rules/<name>.md` through the bridge
  *    and reports the resulting path;
  * 4. digest generation reaches a model even when no session in this process has
@@ -24,6 +25,7 @@
 import { BridgeClient } from './bridge.js'
 import {
   apply,
+  PROJECT_LESSONS_CHARS,
   PROJECT_MEMORY_CHARS,
   PROJECT_RECENT_LIMIT,
   PROJECT_RULES_CHARS,
@@ -182,6 +184,18 @@ async function assemble(scenario) {
           excerpt: '',
           truncated: false,
           legacy: false,
+        },
+        // The undated lessons file: separate from `memory` because it answers a
+        // different question ("what to avoid" vs "what was done") and has its
+        // own prompt budget.
+        lessons: {
+          path: `${CWD}/.agents/memory/LESSONS.md`,
+          exists: false,
+          chars: 0,
+          count: 0,
+          updated: null,
+          excerpt: '',
+          truncated: false,
         },
         rules_dir: null,
         rules: [],
@@ -525,6 +539,10 @@ console.log('project context: the memory excerpt is injected within its budget')
     'the memory excerpt is requested with its budget',
   )
   check(contextCall?.payload?.rule_chars === PROJECT_RULES_CHARS, 'the rules are requested with their budget')
+  check(
+    contextCall?.payload?.lessons_chars === PROJECT_LESSONS_CHARS,
+    'the lessons are requested with their own budget',
+  )
   check(contextCall?.payload?.max_rules === PROJECT_RULES_MAX, 'the rule count is capped')
   check(contextCall?.payload?.recent_limit === PROJECT_RECENT_LIMIT, 'the fallback list is capped')
 }
@@ -564,6 +582,58 @@ console.log('project context: a project without day records falls back to recent
     'the fallback names the per-day file pattern',
   )
   check(!anchor.includes('**本项目工作记录**'), 'the excerpt block is not shown without day records')
+}
+
+console.log('project context: lessons are injected as their own block')
+{
+  const lessonsExcerpt = [
+    '### 2026-11-22',
+    '- `13:15` 日文件名取 UTC 日期，本地 00:30 的记录会落到前一天',
+  ].join('\n')
+  const { anchor } = await assemble({
+    projectContext: {
+      project_id: 'selfcheck-project',
+      root_path: CWD,
+      memory: {
+        dir: `${CWD}/.agents/memory`,
+        path: `${CWD}/.agents/memory/2026-11-22.md`,
+        exists: true,
+        files: [`${CWD}/.agents/memory/2026-11-22.md`],
+        days: ['2026-11-22'],
+        chars: 120,
+        updated: '2026-11-22 13:15:03',
+        excerpt: '## 2026-11-22\n- `13:15` （fix）修了过滤',
+        truncated: false,
+        legacy: false,
+      },
+      lessons: {
+        path: `${CWD}/.agents/memory/LESSONS.md`,
+        exists: true,
+        chars: lessonsExcerpt.length,
+        count: 1,
+        updated: '2026-11-22 13:15:03',
+        excerpt: lessonsExcerpt,
+        truncated: false,
+      },
+      rules_dir: `${CWD}/.agents/rules`,
+      rules: [],
+      rules_truncated: false,
+      recent: [],
+    },
+  })
+  check(anchor.includes('**本项目经验教训**'), 'a lessons file adds its own block')
+  check(
+    anchor.includes('`.agents/memory/LESSONS.md`'),
+    'the lessons block names the undated lessons file',
+  )
+  check(anchor.includes('不分日期'), 'the lessons block says the file is not split by day')
+  check(anchor.includes('日文件名取 UTC 日期'), 'a lesson reaches the prompt')
+  // The two blocks answer different questions and must not merge: the work
+  // excerpt is "what was done", the lessons block is "what to avoid".
+  check(
+    anchor.indexOf('**本项目经验教训**') < anchor.indexOf('**本项目工作记录**'),
+    'lessons are injected before the day work record',
+  )
 }
 
 console.log('project context: an empty project adds no resident block')

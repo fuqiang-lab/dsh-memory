@@ -26,15 +26,12 @@ from .cache import EmbeddingCache
 from .config import L2Config, L3Config, L4Config, MemoryConfig
 from .embedding import EmbeddingProvider, ProbeResult, build_checked_provider, build_provider
 from .errors import MemoryError, NotFoundError, ValidationError
-from .governance import Promotion, PromotionService, SkillArchive
 from .l2 import Episode, EpisodeHit, EpisodicMemory
 from .l3 import Edge, EdgeDecision, Entity, FactInput, SemanticMemory
-from .l4 import Disclosure, ScopeView, Skill, SkillDefinition
+from .l4 import SkillDefinition
 from .maintenance import Maintenance, TaskReport
-from .maturity import MaturityEvidence, TrajectoryStep, TrajectoryStore
 from .retrieval import Retriever, SearchOptions, SearchResult
-from .skills import SkillContext, SkillMatch, SkillRegistry
-from .storage import Store, to_iso, utcnow
+from .storage import Store, json_loads, to_iso, utcnow
 from .text import prewarm
 
 
@@ -117,32 +114,16 @@ class MemorySystem:
             self.store, self.config, self.embeddings, episodic=self.l2, semantic=self.l3,
             embedding_cache=self.embeddings,
         )
-        self.skills = SkillRegistry(
-            self.store, self.config.l4, self.embeddings, embedding_cache=self.embeddings
-        )
-        self.trajectories = TrajectoryStore(self.store, self.config.l4, self.skills)
-        self.archive = SkillArchive(
-            self.store, self.config.l4, self.embeddings, embedding_cache=self.embeddings
-        )
-        # Any path that publishes a skill (user accept, review accept, promotion)
-        # must also land it in the global backup pool.
-        self.skills.on_activate = lambda skill: self.archive.snapshot(skill, status="active")
-        self.promotions = PromotionService(self.store, self.config.l4, self.skills, self.archive)
         self.maintenance = Maintenance(
             self.store,
             self.config,
             episodic=self.l2,
-            semantic=self.l3,
-            registry=self.skills,
-            trajectories=self.trajectories,
-            archive=self.archive,
-            promotions=self.promotions,
         )
 
     # ══ lifecycle ═══════════════════════════════════════════════════════
     def _store_has_vectors(self) -> bool:
         """True if any layer already holds embeddings."""
-        for kind in ("l2", "l3_entity", "l4_skill", "l4_archive"):
+        for kind in ("l2", "l3_entity"):
             try:
                 if self.store.vectors.count(kind):
                     return True
@@ -164,23 +145,85 @@ class MemorySystem:
         Every stored vector is recomputed so the whole corpus lives in one
         vector space. Refuses a dimension change unless ``allow_redimension``
         is set, because the vector index is fixed-width on disk.
-        """
-        from .migrate import reembed
 
-        report = reembed(self.store, provider, allow_redimension=allow_redimension)
+        Only L2 episodes and L3 entities carry vectors: the skill layers that
+        used to be embedded alongside them are files now, so they need no
+        rebuild.
+        """
+        previous_fingerprint = self.store.get_meta("embedding_fingerprint")
+        previous_dim = self.embeddings.dim
+        errors: list[str] = []
+        reembedded: dict[str, int] = {}
+
+        if previous_dim != provider.dim and not allow_redimension:
+            raise ValidationError(
+                f"new provider is {provider.dim}-dim but the store is {previous_dim}-dim; "
+                "pass allow_redimension=True to rebuild the vector tables (existing "
+                "vectors are dropped, the source text is re-embedded)"
+            )
+
+        # The cache is swapped before re-embedding so every write below lands in
+        # the new space.
         self.embeddings = EmbeddingCache(provider)
-        # Rebind every layer that captured the old cache. Each layer keeps two
-        # aliases for the same object, so both must be replaced.
-        for owner in (self.l2, self.l3, self.retriever, self.skills, self.archive):
+        for owner in (self.l2, self.l3, self.retriever):
             for name in ("embeddings", "_cache"):
                 setattr(owner, name, self.embeddings)
+
+        if provider.dim != previous_dim:
+            # vec0 tables are fixed-width: recreate rather than migrate.
+            self.store.vectors.reset(dim=provider.dim)
+
+        for kind, rows, text_of in (
+            ("l2", self.store.query("SELECT ord, summary FROM l2_episodes"), lambda r: r["summary"]),
+            (
+                "l3_entity",
+                self.store.query("SELECT ord, name, type, aliases FROM l3_entities"),
+                self._entity_text,
+            ),
+        ):
+            done = 0
+            for row in rows:
+                try:
+                    vector = provider.embed([text_of(row)])[0]
+                    self.store.vectors.upsert(kind, int(row["ord"]), vector)
+                    done += 1
+                except Exception as exc:  # noqa: BLE001 - one bad row must not abort
+                    errors.append(f"{kind}: {type(exc).__name__}: {exc}")
+            reembedded[kind] = done
+
+        if not errors:
+            self.store.set_meta("embedding_fingerprint", provider.fingerprint)
         self.probe = ProbeResult(ok=True, provider=provider.name, dim=provider.dim)
-        payload = report.to_dict()
-        if report.errors:
+        payload: dict[str, Any] = {
+            "previous_fingerprint": previous_fingerprint,
+            "new_fingerprint": provider.fingerprint,
+            "previous_dim": previous_dim,
+            "new_dim": provider.dim,
+            "reembedded": reembedded,
+            "redimensioned": provider.dim != previous_dim,
+            "errors": errors,
+        }
+        if errors:
             # The fingerprint stays unclaimed on disk (`needs_reembed()` keeps
             # returning True), so a rerun actually finishes the rebuild.
             payload["warning"] = "some layers failed to re-embed; run again to finish"
         return payload
+
+    def _entity_text(self, row: Any) -> str:
+        """The text an L3 entity vector is built from (mirrors ``SemanticMemory``)."""
+        aliases = json_loads(row["aliases"], []) or []
+        return self.l3._entity_text(row["name"], row["type"], aliases)
+
+    def needs_reembed(self) -> bool:
+        """Whether stored vectors were made by a different model than this one.
+
+        The fingerprint is claimed only after a *complete* rebuild
+        (:meth:`change_embedding` with no errors), so a partial re-embed keeps
+        returning True — the honest signal "this space is still mixed", rather
+        than a claim that would silently hide it forever.
+        """
+        stored = self.store.get_meta("embedding_fingerprint")
+        return bool(stored) and stored != self.embeddings.fingerprint
 
     def __enter__(self) -> "MemorySystem":
         return self
@@ -230,13 +273,6 @@ class MemorySystem:
             created_at=row["created_at"],
             last_seen_at=row["last_seen_at"],
         )
-
-    def view(self, project_id: str, *, org_id: str | None = None) -> ScopeView:
-        """Scope view for a project; falls back to the registered org."""
-        if org_id is None:
-            row = self.store.query_one("SELECT org_id FROM projects WHERE project_id = ?", (project_id,))
-            org_id = row["org_id"] if row else None
-        return ScopeView(project_id=project_id, org_id=org_id)
 
     def list_projects(self) -> list[ProjectInfo]:
         return [
@@ -335,14 +371,13 @@ class MemorySystem:
         *,
         project_id: str,
         org_id: str | None = None,
-        mode: Literal["auto", "fast", "deep"] = "auto",
+        mode: Literal["auto", "fast"] = "auto",
         k_l2: int = 6,
         k_l3: int = 8,
         include_dormant: bool = False,
         as_of: str | None = None,
         explain: bool = False,
     ) -> SearchResult:
-        view = self.view(project_id, org_id=org_id)
         options = SearchOptions(
             project_ids=[project_id],
             mode=mode,
@@ -383,230 +418,6 @@ class MemorySystem:
             }
         raise ValidationError("explain() needs edge_id or memory_id")
 
-    # ══ L4: skills ══════════════════════════════════════════════════════
-    def prepare_turn(
-        self,
-        *,
-        project_id: str,
-        user_text: str,
-        available_tools: Sequence[str] = (),
-        available_entities: Sequence[str] = (),
-        intent_labels: Sequence[str] = (),
-        environment: dict[str, Any] | None = None,
-        session_key: str | None = None,
-        turn: int | None = None,
-        loaded_skill_ids: Sequence[str] = (),
-        record_launch: bool = True,
-    ) -> Disclosure:
-        """Everything L4 injects for one user prompt, within the token budget."""
-        return self.skills.prepare_turn(
-            view=self.view(project_id),
-            user_text=user_text,
-            context=SkillContext(
-                tools=frozenset(available_tools),
-                entities=frozenset(available_entities),
-                environment=dict(environment or {}),
-                session_key=session_key,
-                turn=turn,
-                project_id=project_id,
-            ),
-            intent_labels=intent_labels,
-            loaded_skill_ids=loaded_skill_ids,
-            record_launch=record_launch,
-        )
-
-    def add_skill(
-        self,
-        *,
-        project_id: str,
-        definition: SkillDefinition | dict[str, Any],
-        name: str,
-        scope_kind: Literal["project", "org", "sys"] = "project",
-        status: Literal["candidate", "draft", "active"] = "active",
-        ns: Literal["sys", "user", "ext"] = "user",
-        check_archive: bool = True,
-    ) -> dict[str, Any]:
-        """Create a skill, consulting the archive first to avoid duplicates."""
-        from .l4 import coerce_definition
-
-        definition_obj = coerce_definition(definition)
-        verdict, hit = ("new", None)
-        if check_archive:
-            verdict, hit = self.archive.classify(definition_obj.search_text())
-        result: dict[str, Any] = {"archive_verdict": verdict}
-        if verdict == "similar" and hit is not None:
-            result["similar_archive"] = hit.to_dict()
-        if status == "active":
-            # Activation is capacity-checked inside the registry.
-            pass
-        skill = self.skills.create(
-            view=self.view(project_id),
-            definition=definition_obj,
-            name=name,
-            scope_kind=scope_kind,
-            ns=ns,
-            status=status,
-            unaudited=False,
-            activation_reason="user_added",
-        )
-        if status == "active":
-            # Every published skill enters the global backup pool immediately:
-            # creation-time reuse must be able to see the skill from another
-            # project, and a deleted project must not take its procedures with it.
-            self.archive.snapshot(skill, status="active")
-        if verdict == "similar" and hit is not None:
-            self.archive.mark_similar(hit, skill.skill_id)
-        result["skill"] = skill.to_dict()
-        return result
-
-    def load_skill(self, *, project_id: str, skill: str) -> str:
-        """Level-3 disclosure: the full definition text."""
-        return self.skills.level3_definition(self.view(project_id), skill)
-
-    def record_skill_run(
-        self,
-        *,
-        project_id: str,
-        skill: str,
-        outcome: str,
-        success: bool | None = None,
-        steps: Sequence[str] = (),
-        tool_names: Sequence[str] = (),
-        error: str | None = None,
-        deviation: str | None = None,
-        duration_ms: int | None = None,
-        session_key: str | None = None,
-        anchor_id: str | None = None,
-        summary: str | None = None,
-    ) -> dict[str, Any]:
-        """Record an execution outcome; optionally mirror it into L2."""
-        from .skills import RunRecord
-
-        skill_obj = self.skills.find(skill, self.view(project_id))
-        ok = success if success is not None else outcome.lower() in ("success", "ok", "completed")
-        episode_id = None
-        if summary:
-            episode = self.l2.add(
-                project_id=project_id,
-                summary=summary,
-                importance=0.6,
-                event_type="skill-run",
-                outcome=outcome,
-                session_key=session_key,
-                anchor_id=anchor_id,
-                content_key=f"skill-run:{skill_obj.skill_id}:{anchor_id or uuid.uuid4().hex[:8]}",
-            )
-            episode_id = episode.memory_id
-        run_id = self.skills.record_run(
-            skill_obj.skill_id,
-            RunRecord(
-                skill_id=skill_obj.skill_id,
-                outcome=outcome,
-                success=ok,
-                steps=list(steps),
-                tool_names=list(tool_names),
-                duration_ms=duration_ms,
-                error=error,
-                deviation=deviation,
-                project_id=project_id,
-                session_key=session_key,
-                anchor_id=anchor_id,
-                episode_id=episode_id,
-            ),
-        )
-        return {
-            "run_id": run_id,
-            "success": ok,
-            "success_rate": round(self.skills.success_rate(skill_obj.skill_id), 3),
-            "episode_id": episode_id,
-        }
-
-    def capture_trajectory(
-        self,
-        *,
-        project_id: str,
-        steps: Sequence[TrajectoryStep | dict[str, Any]],
-        outcome: str = "success",
-        success: bool = True,
-        session_key: str | None = None,
-        intent_label: str | None = None,
-        preconditions: dict[str, Any] | None = None,
-        launch_context: dict[str, Any] | None = None,
-        episode_ids: Sequence[str] = (),
-        anchor_id: str | None = None,
-    ) -> dict[str, Any] | None:
-        """Store one raw execution trace for offline maturity evaluation."""
-        parsed = [
-            s if isinstance(s, TrajectoryStep) else TrajectoryStep(**s) for s in steps
-        ]
-        traj = self.trajectories.record(
-            project_id=project_id,
-            steps=parsed,
-            outcome=outcome,
-            success=success,
-            session_key=session_key,
-            intent_label=intent_label,
-            preconditions=preconditions,
-            launch_context=launch_context,
-            episode_ids=episode_ids,
-            anchor_id=anchor_id,
-        )
-        return None if traj is None else {"traj_id": traj.traj_id, "signature": traj.signature}
-
-    def review_candidates(self, *, project_id: str) -> list[dict[str, Any]]:
-        """Drafted-but-unpublished skills, for the user review UI."""
-        pending = self.trajectories.pending_candidates(project_id)
-        for item in pending:
-            try:
-                skill = self.skills.get(item["skill_id"]) if item.get("skill_id") else None
-            except NotFoundError:
-                skill = None
-            if skill is not None:
-                item["skill"] = skill.to_dict()
-                item["preview"] = self.skills.level3_definition(self.view(project_id), skill.skill_id)
-        return pending
-
-    def accept_candidate(self, *, project_id: str, skill_id: str) -> Skill:
-        return self.skills.activate(skill_id, reason="user_review")
-    def reject_candidate(self, *, project_id: str, skill_id: str, note: str | None = None) -> Skill:
-        self.store.execute(
-            "UPDATE l4_candidates SET status='rejected', last_reason=?, updated_at=? WHERE skill_id=?",
-            (note or "user_rejected", to_iso(utcnow()), skill_id),
-        )
-        return self.skills.retire(skill_id, reason="user_rejected")
-
-    # ══ L4: governance ══════════════════════════════════════════════════
-    def pending_promotions(self) -> list[dict[str, Any]]:
-        return [p.to_dict() for p in self.promotions.list_pending()]
-
-    def decide_promotion(
-        self,
-        promotion_id: str,
-        *,
-        accept: bool,
-        project_id: str,
-        note: str | None = None,
-        name: str | None = None,
-    ) -> dict[str, Any]:
-        if not accept:
-            promotion = self.promotions.reject(promotion_id, note=note)
-            return {"status": promotion.status}
-        skill = self.promotions.accept(
-            promotion_id, view=self.view(project_id), name=name, note=note
-        )
-        return {"status": "accepted", "skill": skill.to_dict()}
-
-    def archive_project(self, project_id: str) -> dict[str, Any]:
-        """Snapshot every visible skill, then flag them orphaned.
-
-        Used when a project is deleted: the procedures survive in the global
-        archive and can be referenced from a future project.
-        """
-        skills = self.skills.visible(self.view(project_id), include_cold=True, include_retired=False)
-        archived = [self.archive.snapshot(s, status="active") for s in skills]
-        orphaned = self.archive.mark_orphaned(project_id)
-        return {"snapshot_archive_ids": archived, "orphaned": orphaned}
-
     # ══ maintenance / observability ═════════════════════════════════════
     def run_maintenance(
         self, *, project_ids: list[str] | None = None, tasks: list[str] | None = None, force: bool = False
@@ -623,9 +434,6 @@ class MemorySystem:
             "anchors": {"count": self.anchors.count()},
             "l2": self.l2.stats(project_id),
             "l3": self.l3.stats(project_id),
-            "l4": self.skills.stats(self.view(project_id)) if project_id else self.skills.stats(),
-            "archive": self.archive.stats(),
-            "promotions": self.promotions.stats(),
             "maintenance": self.maintenance.status(),
             "schema_version": self.store.get_meta("schema_version"),
         }

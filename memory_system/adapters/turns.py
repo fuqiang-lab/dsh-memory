@@ -7,9 +7,7 @@ is one such runtime and its adapter lives outside this package.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Literal, Protocol, Sequence, runtime_checkable
-
-from ..l4 import Disclosure
+from typing import Any, Literal, Protocol, Sequence, runtime_checkable
 
 EventKind = Literal[
     "turn_start",
@@ -55,21 +53,20 @@ class NormalizedEvent:
 
 @dataclass(slots=True)
 class TurnContext:
-    """What the memory system hands back to the host for one turn."""
+    """What the memory system hands back to the host for one turn.
+
+    There is no skill block: skills are files that the host's own skill catalog
+    discovers and the model loads with the native ``skill`` tool, so this
+    package does not render an index into the prompt.
+    """
 
     project_id: str
-    skills: Disclosure | None = None
     recall: Any | None = None
-    soft_skill_names: list[str] = field(default_factory=list)
     tokens_estimated: int = 0
 
     def render(self) -> str:
         """The text an adapter injects. Empty string means inject nothing."""
         blocks: list[str] = []
-        if self.skills is not None:
-            rendered = self.skills.render()
-            if rendered:
-                blocks.append(rendered)
         if self.recall is not None and not self.recall.empty:
             lines = ["## 相关记忆"]
             for ep in getattr(self.recall, "episodes", ())[:4]:
@@ -83,19 +80,13 @@ class TurnContext:
 
 @runtime_checkable
 class TurnGateway(Protocol):
-    """The port a host adapter implements; :class:`MemorySystem` satisfies the core."""
+    """The port a host adapter implements; :class:`MemorySystem` satisfies it."""
 
     def ensure_project(self, project_id: str, **fields: Any) -> Any: ...
-
-    def prepare_turn(self, *, project_id: str, user_text: str, **kwargs: Any) -> Disclosure: ...
 
     def recall(self, query: str, *, project_id: str, **kwargs: Any) -> Any: ...
 
     def remember(self, *, project_id: str, summary: str, **kwargs: Any) -> dict[str, Any]: ...
-
-    def capture_trajectory(self, *, project_id: str, steps: Sequence[Any], **kwargs: Any) -> Any: ...
-
-    def record_skill_run(self, *, project_id: str, skill: str, outcome: str, **kwargs: Any) -> dict[str, Any]: ...
 
 
 @dataclass(slots=True)

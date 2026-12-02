@@ -395,11 +395,11 @@ def cmd_status(memory: MemorySystem, payload: dict[str, Any]) -> dict[str, Any]:
         "digest": latest.to_dict() if latest else None,
         "project_summary": (str(memory_info["path"]) if memory_info and memory_info["path"] else None),
         "project_memory": str(project_files.memory_dir(root)) if root else None,
+        "project_lessons": str(project_files.lessons_path(root)) if root else None,
         "project_rules": str(project_files.rules_dir(root)) if root else None,
         "memories": listing["total"],
         "probe": probe_payload(memory),
         "stats": stats,
-        "pending_candidates": len(memory.review_candidates(project_id=project)),
     }
 
 
@@ -445,7 +445,7 @@ def cmd_projects(memory: MemorySystem, payload: dict[str, Any]) -> dict[str, Any
 
 @command("project.context")
 def cmd_project_context(memory: MemorySystem, payload: dict[str, Any]) -> dict[str, Any]:
-    """The project memory excerpt and rules a session starts with.
+    """The project memory excerpt, lessons and rules a session starts with.
 
     Returns ``memory`` even when no day file is readable (``exists: false``), so
     the host can tell "not read yet" from "this project has no work". The
@@ -453,6 +453,12 @@ def cmd_project_context(memory: MemorySystem, payload: dict[str, Any]) -> dict[s
     has database records, ``recent`` carries the newest work lines as a
     fallback: a read-only checkout cannot be written, and losing the project's
     history there would be worse than reading the store.
+
+    ``lessons`` is read from the same directory but is *not* part of ``memory``:
+    the day files answer "what was done", the undated lessons file answers "what
+    to avoid", and a host that budgeted the two together would let one push the
+    other out of the prompt. It is read even when no day file exists -- a
+    project can have learned something before it recorded any work.
     """
     project = _project(payload)
     root = resolve_project_root(payload.get("cwd"))
@@ -474,6 +480,15 @@ def cmd_project_context(memory: MemorySystem, payload: dict[str, Any]) -> dict[s
             "truncated": False,
             "legacy": False,
         },
+        "lessons": {
+            "path": None,
+            "exists": False,
+            "chars": 0,
+            "count": 0,
+            "updated": None,
+            "excerpt": "",
+            "truncated": False,
+        },
         "rules_dir": None,
         "rules": [],
         "rules_truncated": False,
@@ -494,6 +509,9 @@ def cmd_project_context(memory: MemorySystem, payload: dict[str, Any]) -> dict[s
 
     result["memory"] = project_files.read_project_memory(
         root, max_chars=_limit(payload, "memory_chars", 1200, 8000)
+    )
+    result["lessons"] = project_files.read_lessons(
+        root, max_chars=_limit(payload, "lessons_chars", 1600, 8000)
     )
     result["rules_dir"] = str(project_files.rules_dir(root))
     rules, truncated = project_files.read_rules(
@@ -989,6 +1007,11 @@ def cmd_memory_capture(memory: MemorySystem, payload: dict[str, Any]) -> dict[st
 
 GLOBAL_SCOPE = "global"
 
+#: Token ceiling for the one-line global skill catalog (``skill.index``).
+#: A fixed constant now that the L4 config object is empty: the value is part
+#: of the design (§6.5), not something a deployment tunes per machine.
+_SKILL_INDEX_BUDGET_TOKENS = 500
+
 
 def _skill_scope(payload: dict[str, Any]) -> tuple[str, Path]:
     """This session's project id and the checkout that owns its skill bundles."""
@@ -1100,7 +1123,7 @@ def cmd_skill_index(memory: MemorySystem, payload: dict[str, Any]) -> dict[str, 
     lines = [_file_index_line(s) for s in files if s.problem is None]
     # The design's rule is to degrade, never to overflow: a home directory with
     # a hundred skills would otherwise push every one of them into the prompt.
-    budget = memory.config.l4.index_budget_tokens
+    budget = _SKILL_INDEX_BUDGET_TOKENS
     kept: list[str] = []
     used = 0
     for line in lines:
@@ -1222,50 +1245,6 @@ def cmd_skill_get(memory: MemorySystem, payload: dict[str, Any]) -> dict[str, An
         "skill": bundle.to_dict(project_id=project, scope=scope),
         "definition": _file_definition(bundle),
         "markdown": bundle.body,
-    }
-
-
-@command("skill.run")
-def cmd_skill_run(memory: MemorySystem, payload: dict[str, Any]) -> dict[str, Any]:
-    """Record one execution of a skill (feeds the success rate in ``skill.list``).
-
-    Evidence is appended to ``<memoryHome>/l4_runs`` instead of the database:
-    the evidence follows the skill, and the repository stays free of a log that
-    changes on every run. Global skills record under the reserved scope key
-    ``_global``.
-    """
-    project, root = _skill_scope(payload)
-    name_or_id = _skill_name(payload)
-    outcome = str(payload.get("outcome") or "success")
-    success = payload.get("success")
-    if success is None:
-        success = outcome == "success"
-    bundle = project_skills.resolve(
-        project_skills.discover(root), name_or_id, project_id=project
-    )
-    scope = "project"
-    ledger_scope = project
-    if bundle is None:
-        bundle = project_skills.resolve(
-            project_skills.discover_at(_global_root()), name_or_id
-        )
-        scope = GLOBAL_SCOPE
-        ledger_scope = "_global"
-    if bundle is None:
-        raise NotFoundError(f"skill {name_or_id} not found")
-    return {
-        "project_id": project,
-        "source": "file",
-        "scope": scope,
-        **project_skills.append_run(
-            _skill_home(memory),
-            ledger_scope,
-            bundle.name,
-            outcome=outcome,
-            success=_bool(success),
-            error=payload.get("error"),
-            deviation=payload.get("deviation"),
-        ),
     }
 
 

@@ -298,8 +298,10 @@ export function buildTools({
           type: 'string',
           description:
             'decision / preference / fix / fact / note / incident / postmortem / manual。' +
-            '只有 decision、fix、fact、incident、postmortem、manual 会被当作"已做过的工作"写进项目工作记录；' +
-            'note（默认）与 preference 仍可检索，但不计入工作记录。其他值一律归为 note。',
+            '只有 decision、fix、fact、incident、postmortem、manual 会被当作"已做过的工作"写进按日期的工作摘要；' +
+            'note（默认）与 preference 仍可检索，但不计入工作摘要。其他值一律归为 note。' +
+            'postmortem 额外写进项目的 .agents/memory/LESSONS.md（不分日期，长期保留），' +
+            '用于"踩过的坑与下次怎么做"；incident 只记发生了什么，不进教训文件。',
         },
         importance: { type: 'number', description: '0 到 1，默认 0.6。' },
         outcome: { type: 'string', description: 'success / failure / neutral。' },
@@ -546,7 +548,7 @@ export function buildTools({
           ? `记忆库已保留创建记录 \`${result.record_id}\`。`
           : '记忆库创建记录未写入（技能文件已保存）。'
         return textOutput(
-          `已创建${where} \`${skill.qualified_name}\`（${skill.step_count} 步），写入 \`${skill.path}\`。下一回合起 DSH 技能目录会列出它，可用 \`skill\` 工具加载；执行后同 skill_run 记录结果，做法过时用 skill_retire 退役。${record}`,
+          `已创建${where} \`${skill.qualified_name}\`（${skill.step_count} 步），写入 \`${skill.path}\`。下一回合起 DSH 技能目录会列出它，可用 \`skill\` 工具加载；做过的技能想退役时用 skill_retire。${record}`,
         )
       },
     },
@@ -586,35 +588,6 @@ export function buildTools({
           exec?.signal,
         )
         return textOutput(result?.markdown || `未找到技能 ${args.skill}。`)
-      },
-    },
-    {
-      name: 'skill_run',
-      description:
-        '记录一次技能执行的结果。技能被真正按步骤用过之后调用，用于成功率；只是看一眼技能不要调用。执行记录追加到记忆库目录下的 `l4_runs`，不进技能目录。',
-      parameters: {
-        skill: { type: 'string', required: true, description: '技能名或 skill_id。' },
-        outcome: { type: 'string', description: 'success / failure / partial，默认 success。' },
-        error: { type: 'string', description: '失败原因，可省略。' },
-        deviation: { type: 'string', description: '步骤偏离说明，可省略。' },
-      },
-      output: TEXT_OUTPUT,
-      async execute(args, exec) {
-        const result = await call(
-          'skill.run',
-          {
-            project_id: await requireProject(exec),
-            cwd: cwdOf(exec),
-            skill: args.skill,
-            outcome: args.outcome || 'success',
-            error: args.error,
-            deviation: args.deviation,
-          },
-          exec?.signal,
-        )
-        return textOutput(
-          `已记录执行 \`${result?.run_id ?? '?'}\`，当前成功率 ${result?.success_rate ?? '?'}。`,
-        )
       },
     },
     {

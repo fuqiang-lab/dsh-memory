@@ -22,18 +22,18 @@ Markdown 备份、项目每日工作记录与项目规则文件全部由 `memory
 | `rule_add` | 把用户对项目的约定、规则写成 `<repo>/.agents/rules/<name>.md`（kebab-case 文件名 + frontmatter；同名不覆盖，规则不进记忆库与摘要） |
 | `skill_create` | 把验证过的做法写成技能文件：默认本项目 `.agents/skills/<name>/SKILL.md`；`scope=global` 写 `~/.agents/skills/<name>/SKILL.md`——全局必须先用 `ask_user_question`（问题 id `dsh-memory:skill-scope`、选项 id `global`）取得用户答复，宿主读到该答复才放行；`user_approved` 已从模型可见参数中移除，模型无法自我声明同意 |
 | `skill_list` / `skill_get` | 列出 / 读取技能（项目技能与全局技能都在磁盘，`skill_list` 合并两处） |
-| `skill_run` / `skill_retire` | 记录执行结果（写 `<memoryHome>/l4_runs` 台账）/ 退役（目录移进 `.retired/`；退役全局技能同样需要用户同意） |
+| `skill_retire` | 退役技能：目录移进同级 `.retired/`；退役全局技能需要用户同意 |
 
 ## 系统提示词里的两处内容
 
 | Section | order | 内容 | 开关 |
 | --- | --- | --- | --- |
 | `dsh-memory:instruction` | `1` | 用户自己写的**系统指令**原文，`interpolate: false`（`{{…}}` 保持字面） | 设置页开关（`config.systemPromptAnchor` 无关） |
-| `dsh-memory:anchor` | `9500` | 记忆锚点：摘要规模/时间、用户画像规模、本项目 `.agents/memory/` 日文件摘录与 `.agents/rules/*.md`、工具使用规则 | `systemPromptAnchor` |
+| `dsh-memory:anchor` | `9500` | 记忆锚点：摘要规模/时间、用户画像规模、本项目 `.agents/rules/*.md`、`.agents/memory/LESSONS.md` 经验教训、`.agents/memory/` 日文件的工作摘要、工具使用规则 | `systemPromptAnchor` |
 
 系统指令放在最前面（`1`，紧跟 `dsh-system-prompt` 保留给部署人格前缀的 `0`），因为它是用户自己的文字，读起来就是人格的一部分，而不是记忆条目。空文本或开关关闭时该 section 渲染成 `''`，`renderPrompt` 会丢弃空 section——所以没写指令的用户一分 token 都不付。
 
-锚点里的**项目上下文**在会话首次装配时通过桥接 `project.context` 读取，按 `cwd` 缓存 15 秒：`.agents/memory/` 下按 UTC 日期分的日文件（最新一天在前拼接，≤1200 字）与 `.agents/rules/*.md` 的全部规则（≤2400 字 / 12 条，按文件名排序以保证稳定、利于前缀缓存）；还没有日文件时退回上一版的单文件 `MEMORY.md`（只读 checkout 里常见），再无记录时退回该项目最新的 L2 工作条目（≤8 条）。提示词只放摘录，完整历史从日文件读、完整规则从 `.agents/rules/` 读。
+锚点里的**项目上下文**在会话首次装配时通过桥接 `project.context` 读取，按 `cwd` 缓存 15 秒，按顺序注入三块：`.agents/rules/*.md` 的全部规则（≤2400 字 / 12 条，按文件名排序以保证稳定、利于前缀缓存）、`.agents/memory/LESSONS.md` 的经验教训（不分日期，≤1600 字）、`.agents/memory/` 下按 UTC 日期分的日文件工作摘要（最新一天在前拼接，≤1200 字）；还没有日文件时退回上一版的单文件 `MEMORY.md`（只读 checkout 里常见），再无记录时退回该项目最新的 L2 工作条目（≤8 条）。教训与工作摘要**各占一份预算**：共用一个额度会让忙碌的一天把「下次别这么干」挤出提示词。提示词只放摘录，完整历史从日文件读、完整规则从 `.agents/rules/` 读。
 
 技能分两处存，都是文件：**项目技能**在仓库 `.agents/skills`（DSH 自己的技能目录会列出它，并用原生 `skill` 工具加载），**全局技能**在 `~/.agents/skills`（所有项目共享，可用 `DSH_MEMORY_GLOBAL_SKILLS` 覆盖）。`org` / `sys` 数据库作用域已移除；全局技能的创建与退役是用户决策，模型必须先征得同意。每次成功创建还会在记忆库留一条 L2 审计记录，但技能定义本身只在 `SKILL.md` 里。
 
@@ -51,12 +51,14 @@ Markdown 备份、项目每日工作记录与项目规则文件全部由 `memory
 | 记忆条目 | **记忆查看与编辑**：列出、搜索、改内容/重要度/类型/标签、归档与恢复 |
 | 备份与恢复 | 导出 Markdown；从 Markdown 预览并恢复 |
 
-除全局摘要外，`memory_system` 还会自动维护每个项目的两类文件：`.agents/memory/<YYYY-MM-DD>.md`
-按 UTC 日记录该项目那天做过的工作（派生视图，可随时重新生成；单日最多 300 条，内容变化才原子
-替换），`.agents/rules/` 下一条规则一份 markdown 记录用户对项目的约定。两者都会在会话首次装配
-系统提示词时自动注入。上一版布局的单文件 `.agents/memory/MEMORY.md` 与更早的仓库根
-`DSH_MEMORY.md` 会在成功写入日文件后删除（只处理带 `<!-- dsh-memory:project-summary -->`
-标记的生成文件，用户手写的不动）。
+除全局摘要外，`memory_system` 还会自动维护每个项目的三类文件：`.agents/memory/<YYYY-MM-DD>.md`
+按 UTC 日记录该项目那天**做过的工作摘要**（派生视图，可随时重新生成；单日最多 300 条，内容变化才原子
+替换）；`.agents/memory/LESSONS.md` 收整个项目的**经验教训**，一份、不分日期（只收
+`event_type="postmortem"` 的记录，最多 200 条，按学到的日期分组显示但不再按日期分文件）；
+`.agents/rules/` 下一条规则一份 markdown 记录用户对项目的约定。三者都会在会话首次装配系统提示词时
+自动注入。上一版布局的单文件 `.agents/memory/MEMORY.md` 与更早的仓库根 `DSH_MEMORY.md` 会在成功
+写入日文件后删除（只处理带 `<!-- dsh-memory:project-summary -->` 标记的生成文件，用户手写的不动；
+`LESSONS.md` 同理，手写的一份既不读回也不覆盖）。
 
 ## 安装
 
@@ -123,10 +125,10 @@ python -m memory_system status '{\"cwd\": \"D:\\\\Coding\\\\dsh-memory\"}'
 
 ### 项目记忆与规则相关命令
 
-- `project.context`：请求 `{"cwd": "...", "memory_chars"?: 1200, "max_rules"?: 12, "rule_chars"?: 2400, "recent_limit"?: 8}`；返回当前项目的记忆摘录 `memory {dir, path, exists, files, days, chars, updated, excerpt, truncated, legacy}`、规则列表 `rules [{name, title, description, path, chars, content}]`、`rules_dir`、`rules_truncated`，以及没有可读记录时的兜底 `recent [{summary}]`。`dir` 是 `.agents/memory/` 目录，`path` 是最新一天的日文件（没有日文件时为旧单文件 `MEMORY.md`），`files` / `days` 是读到的日文件路径与日期（新的在前），`legacy` 表示这次读的是上一版的单文件布局。插件在首次提示词装配时调用它，按 cwd 缓存 15 秒。
+- `project.context`：请求 `{"cwd": "...", "memory_chars"?: 1200, "lessons_chars"?: 1600, "max_rules"?: 12, "rule_chars"?: 2400, "recent_limit"?: 8}`；返回当前项目的工作摘要摘录 `memory {dir, path, exists, files, days, chars, updated, excerpt, truncated, legacy}`、经验教训 `lessons {path, exists, chars, count, updated, excerpt, truncated}`、规则列表 `rules [{name, title, description, path, chars, content}]`、`rules_dir`、`rules_truncated`，以及没有可读记录时的兜底 `recent [{summary}]`。`dir` 是 `.agents/memory/` 目录，`path` 是最新一天的日文件（没有日文件时为旧单文件 `MEMORY.md`），`files` / `days` 是读到的日文件路径与日期（新的在前），`legacy` 表示这次读的是上一版的单文件布局。`lessons` 是独立的一份读（`count` 为抽到的教训条数，不含分组标题）：教训与工作摘要各占一份预算，互不挤占。插件在首次提示词装配时调用它，按 cwd 缓存 15 秒。
 - `rule.write`：请求 `{"cwd": "...", "name": "kebab-case", "title": "...", "description": "...", "content": "..."}`，写 `<projectRoot>/.agents/rules/<name>.md`，返回 `{"path", "name", "project_id", "root_path"}`；同名文件已存在返回 `conflict`。
 
-`status` 增加 `project_memory` / `project_rules`（当前项目记忆**目录** `.agents/memory/` 与规则目录的路径）；旧的 `project_summary` 仍然返回，现在指向最新一天的日文件（没有日文件时指向旧单文件 `MEMORY.md`，两者都没有则为 `null`）。
+`status` 增加 `project_memory` / `project_lessons` / `project_rules`（当前项目记忆**目录** `.agents/memory/`、教训文件与规则目录的路径）；旧的 `project_summary` 仍然返回，现在指向最新一天的日文件（没有日文件时指向旧单文件 `MEMORY.md`，两者都没有则为 `null`）。
 
 ## 模型调用
 

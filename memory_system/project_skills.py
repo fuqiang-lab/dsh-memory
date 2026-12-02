@@ -24,9 +24,10 @@ Frontmatter is the contract with that provider: ``name`` (kebab-case),
 the Chinese title, trigger words, prerequisites, timestamps — rides inside
 ``metadata``, a free-form mapping DSH carries but never interprets.
 
-Run evidence stays out of the repository: one line per run would leave
-``git status`` permanently dirty, so it goes to
-``<memoryHome>/l4_runs/<project_id>/<name>.jsonl``.
+Run evidence is **not** recorded: ``skill.run`` and its ``l4_runs`` ledger were
+removed. The ledger had no consumer (no ranking, retirement or archive scan read
+it), and a duplicate check does not need it — the model sees the loaded skill
+list, which is where "is this already a skill?" is answered.
 
 The module takes a resolved ``project_root`` / ``memory_home`` and never walks
 the tree itself; locating the project root is the bridge's job, and keeping it
@@ -50,7 +51,6 @@ from .storage import to_iso, utcnow
 SKILL_DIR = Path(".agents") / "skills"
 RETIRED_DIR = ".retired"
 SKILL_FILE = "SKILL.md"
-LEDGER_DIR = "l4_runs"
 #: Overrides the user-wide root in tests and non-default installations.
 GLOBAL_SKILLS_ENV = "DSH_MEMORY_GLOBAL_SKILLS"
 
@@ -181,11 +181,6 @@ def _root(project_root: Path | str, scope: str) -> Path:
     if scope == "global":
         return global_skill_root(project_root)
     return skill_root(project_root)
-
-
-def ledger_path(memory_home: Path | str, project_id: str, name: str) -> Path:
-    """Where one skill's run records are appended."""
-    return Path(memory_home) / LEDGER_DIR / _slug(project_id) / f"{_slug(name)}.jsonl"
 
 
 def _slug(value: str) -> str:
@@ -617,102 +612,3 @@ def retire_at(root: Path | str, name: str, *, scope: str = "project") -> Project
     os.replace(skill.bundle, target)
     return replace(skill, bundle=target, path=target / SKILL_FILE)
 
-
-# ══ run ledger ══════════════════════════════════════════════════════════
-
-
-def append_run(
-    memory_home: Path | str,
-    project_id: str,
-    name: str,
-    *,
-    outcome: str,
-    success: bool,
-    error: str | None = None,
-    deviation: str | None = None,
-    window: int = 10,
-) -> dict[str, Any]:
-    """Append one execution record and report the rolling success rate."""
-    path = ledger_path(memory_home, project_id, name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    record = {
-        "run_id": uuid.uuid4().hex[:12],
-        "skill": name,
-        "project_id": project_id,
-        "outcome": outcome,
-        "success": bool(success),
-        "error": error,
-        "deviation": deviation,
-        "at": to_iso(utcnow()),
-    }
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-    return {
-        "run_id": record["run_id"],
-        "success": record["success"],
-        **run_stats(memory_home, project_id, name, window=window),
-    }
-
-
-def import_runs(
-    memory_home: Path | str,
-    project_id: str,
-    name: str,
-    records: Iterable[dict[str, Any]],
-    *,
-    window: int = 10,
-) -> dict[str, Any]:
-    """Append historical run records — used when a store row becomes a bundle.
-
-    Timestamps are kept: the ledger is evidence, and stamping a migration with
-    "now" would make three old failures look like three new ones.
-    """
-    path = ledger_path(memory_home, project_id, name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    written = 0
-    with path.open("a", encoding="utf-8") as handle:
-        for record in records:
-            entry = {
-                "run_id": str(record.get("run_id") or uuid.uuid4().hex[:12]),
-                "skill": name,
-                "project_id": project_id,
-                "outcome": str(record.get("outcome") or "success"),
-                "success": bool(record.get("success")),
-                "error": record.get("error"),
-                "deviation": record.get("deviation"),
-                "at": record.get("at") or to_iso(utcnow()),
-                "imported": True,
-            }
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            written += 1
-    return {"imported": written, **run_stats(memory_home, project_id, name, window=window)}
-
-
-def run_stats(memory_home: Path | str, project_id: str, name: str, *, window: int = 10) -> dict[str, Any]:
-    """Runs recorded so far and the success rate over the last ``window``."""
-    path = ledger_path(memory_home, project_id, name)
-    records: list[dict[str, Any]] = []
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                parsed = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(parsed, dict):
-                records.append(parsed)
-    recent = records[-window:] if window > 0 else records
-    rate = (
-        round(sum(1 for record in recent if record.get("success")) / len(recent), 3)
-        if recent
-        else None
-    )
-    return {
-        "runs": len(records),
-        "window": len(recent),
-        "success_rate": rate,
-        "last_run_at": records[-1].get("at") if records else None,
-        "ledger": str(path),
-    }

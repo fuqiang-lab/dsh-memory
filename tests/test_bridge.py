@@ -591,13 +591,10 @@ def _maintenance(home: str, **payload) -> dict:
 
 
 def test_maintenance_run_runs_every_task_then_respects_the_cadence(capture_home):
+    # ``decay`` is the only scheduled task left: the trajectory, community,
+    # archive and promotion scanners all drove tables this build dropped.
     forced = _maintenance(capture_home, force=True)
-    assert {report["name"] for report in forced["reports"]} == {
-        "decay",
-        "consolidate",
-        "archive_scan",
-        "promotions",
-    }
+    assert {report["name"] for report in forced["reports"]} == {"decay"}
     assert all(report["ran"] for report in forced["reports"]), forced["reports"]
     assert forced["due"] == []
 

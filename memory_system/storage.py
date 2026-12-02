@@ -166,184 +166,6 @@ CREATE TABLE IF NOT EXISTS l3_change_sources (
 );
 CREATE INDEX IF NOT EXISTS idx_l3_change_sources_ep ON l3_change_sources(episode_id);
 
-CREATE TABLE IF NOT EXISTS l3_communities (
-    project_id    TEXT NOT NULL,
-    community_id  TEXT NOT NULL,
-    label         TEXT,
-    summary       TEXT,
-    member_ids    TEXT NOT NULL,
-    size          INTEGER NOT NULL,
-    signature     TEXT NOT NULL,
-    computed_at   TEXT NOT NULL,
-    PRIMARY KEY (project_id, community_id)
-);
-
--- ─── L4 procedural memory (runtime registry) ───────────────────────────────
-CREATE TABLE IF NOT EXISTS l4_skills (
-    ord                 INTEGER PRIMARY KEY AUTOINCREMENT,
-    skill_id            TEXT NOT NULL UNIQUE,
-    ns                  TEXT NOT NULL,
-    qualified_name      TEXT NOT NULL,
-    scope_kind          TEXT NOT NULL,
-    scope_ref           TEXT,
-    title               TEXT NOT NULL,
-    description         TEXT NOT NULL,
-    version             INTEGER NOT NULL DEFAULT 1,
-    status              TEXT NOT NULL DEFAULT 'candidate',
-    tier                TEXT NOT NULL DEFAULT 'warm',
-    definition          TEXT NOT NULL,
-    launch_contexts     TEXT NOT NULL DEFAULT '[]',
-    search_text         TEXT NOT NULL DEFAULT '',
-    search_hash         TEXT NOT NULL DEFAULT '',
-    origin_project      TEXT,
-    parent_skill_id     TEXT,
-    merged_from         TEXT NOT NULL DEFAULT '[]',
-    supersedes          TEXT NOT NULL DEFAULT '[]',
-    promoted_to         TEXT,
-    related_skill_ids   TEXT NOT NULL DEFAULT '[]',
-    unaudited           INTEGER NOT NULL DEFAULT 0,
-    created_at          TEXT NOT NULL,
-    updated_at          TEXT NOT NULL,
-    published_at        TEXT,
-    archived_at         TEXT
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_l4_qualified ON l4_skills(qualified_name);
-CREATE INDEX IF NOT EXISTS idx_l4_scope ON l4_skills(scope_kind, scope_ref, status);
-CREATE INDEX IF NOT EXISTS idx_l4_tier ON l4_skills(scope_kind, scope_ref, tier, status);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS l4_fts USING fts5(
-    skill_id UNINDEXED,
-    body,
-    tokenize = 'unicode61'
-);
-
-CREATE TABLE IF NOT EXISTS l4_runs (
-    run_id          TEXT PRIMARY KEY,
-    skill_id        TEXT NOT NULL,
-    project_id      TEXT,
-    session_key     TEXT,
-    outcome         TEXT NOT NULL,
-    success         INTEGER NOT NULL,
-    steps           TEXT NOT NULL DEFAULT '[]',
-    tool_names      TEXT NOT NULL DEFAULT '[]',
-    duration_ms     INTEGER,
-    error           TEXT,
-    launch_context  TEXT NOT NULL DEFAULT '{}',
-    deviation       TEXT,
-    anchor_id       TEXT,
-    episode_id      TEXT,
-    started_at      TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_l4_runs_skill ON l4_runs(skill_id, started_at);
-CREATE INDEX IF NOT EXISTS idx_l4_runs_project ON l4_runs(project_id, started_at);
-
--- The raw trajectory log that the maturity/abstraction pipeline mines.
-CREATE TABLE IF NOT EXISTS l4_trajectories (
-    traj_id         TEXT PRIMARY KEY,
-    steps_hash      TEXT NOT NULL,
-    project_id      TEXT,
-    signature       TEXT NOT NULL,
-    variant         TEXT NOT NULL,
-    intent_label    TEXT,
-    steps           TEXT NOT NULL,
-    tool_names      TEXT NOT NULL DEFAULT '[]',
-    preconditions   TEXT NOT NULL DEFAULT '{}',
-    launch_context  TEXT NOT NULL DEFAULT '{}',
-    outcome         TEXT NOT NULL,
-    success         INTEGER NOT NULL,
-    sessions        TEXT NOT NULL DEFAULT '[]',
-    episode_ids     TEXT NOT NULL DEFAULT '[]',
-    anchor_id       TEXT,
-    derived_skill   TEXT,
-    created_at      TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_l4_traj_sig ON l4_trajectories(signature, variant);
-CREATE INDEX IF NOT EXISTS idx_l4_traj_derived ON l4_trajectories(derived_skill);
-
-CREATE TABLE IF NOT EXISTS l4_candidates (
-    candidate_id    TEXT PRIMARY KEY,
-    project_id      TEXT NOT NULL,
-    signature       TEXT NOT NULL,
-    variant         TEXT NOT NULL,
-    intent_label    TEXT NOT NULL,
-    evidence        TEXT NOT NULL,
-    preconditions   TEXT NOT NULL DEFAULT '{}',
-    status          TEXT NOT NULL DEFAULT 'pending',
-    skill_id        TEXT,
-    attempts        INTEGER NOT NULL DEFAULT 0,
-    last_reason     TEXT,
-    created_at      TEXT NOT NULL,
-    updated_at      TEXT NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_l4_cand_sig ON l4_candidates(project_id, signature, variant);
-
--- Skill archive: global backup pool, never matched at runtime.
-CREATE TABLE IF NOT EXISTS l4_archive (
-    ord              INTEGER PRIMARY KEY AUTOINCREMENT,
-    archive_id       TEXT NOT NULL UNIQUE,
-    origin_skill_id  TEXT,
-    origin_project   TEXT,
-    ns               TEXT NOT NULL,
-    name             TEXT NOT NULL,
-    description      TEXT NOT NULL,
-    search_text      TEXT NOT NULL,
-    search_hash      TEXT NOT NULL,
-    definition       TEXT NOT NULL,
-    status           TEXT NOT NULL DEFAULT 'active',
-    superseded_by    TEXT,
-    similar_to       TEXT NOT NULL DEFAULT '[]',
-    labels           TEXT NOT NULL DEFAULT '[]',
-    snapshot_at      TEXT NOT NULL,
-    last_used_at     TEXT,
-    promoted_from    TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_l4_archive_origin ON l4_archive(origin_skill_id);
-CREATE INDEX IF NOT EXISTS idx_l4_archive_hash ON l4_archive(search_hash);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS l4_archive_fts USING fts5(
-    archive_id UNINDEXED,
-    body,
-    tokenize = 'unicode61'
-);
-
--- Promotion recommendations: the system proposes, the user decides.
-CREATE TABLE IF NOT EXISTS l4_promotions (
-    promotion_id       TEXT PRIMARY KEY,
-    cluster_key        TEXT NOT NULL,
-    proposal_scope     TEXT NOT NULL DEFAULT 'global',
-    suggestion         TEXT NOT NULL,
-    rationale          TEXT NOT NULL,
-    evidence           TEXT NOT NULL,
-    copy_from          TEXT NOT NULL DEFAULT '[]',
-    similarity         REAL NOT NULL,
-    step_consistency   REAL NOT NULL,
-    status             TEXT NOT NULL DEFAULT 'pending',
-    decision_note      TEXT,
-    decided_by         TEXT,
-    created_at         TEXT NOT NULL,
-    updated_at         TEXT NOT NULL,
-    decided_at         TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_l4_promo_status ON l4_promotions(status, created_at);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_l4_promo_cluster
-    ON l4_promotions(cluster_key, status) WHERE status = 'pending';
-
-CREATE TABLE IF NOT EXISTS l4_launches (
-    launch_id         TEXT PRIMARY KEY,
-    session_key       TEXT,
-    turn              INTEGER,
-    project_id        TEXT NOT NULL,
-    user_text         TEXT,
-    intent_labels     TEXT NOT NULL DEFAULT '[]',
-    available_tools   TEXT NOT NULL DEFAULT '[]',
-    available_skills  TEXT NOT NULL DEFAULT '[]',
-    offered           TEXT NOT NULL DEFAULT '[]',
-    capability_gaps   TEXT NOT NULL DEFAULT '[]',
-    created_at        TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_l4_launch_time ON l4_launches(created_at);
-CREATE INDEX IF NOT EXISTS idx_l4_launch_session ON l4_launches(session_key, turn);
-
 -- ─── operations log: every rejected/degraded thing, for observability ───────
 CREATE TABLE IF NOT EXISTS events (
     event_id    TEXT PRIMARY KEY,
@@ -361,9 +183,33 @@ CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind, created_at);
 VEC_TABLES = {
     "l2": "vec_l2",
     "l3_entity": "vec_l3_entity",
-    "l4_skill": "vec_l4_skill",
-    "l4_archive": "vec_l4_archive",
 }
+
+#: Tables earlier builds created but this one never reads or writes. They are
+#: dropped on open rather than merely ignored: an empty table costs nothing to
+#: keep but everything to maintain (schema changes, migrations, backup size),
+#: and ``l3_communities`` held a deep-path index that retrieval no longer runs.
+#: ``IF EXISTS`` keeps the drop idempotent on a fresh database.
+_DROPPED_TABLES = (
+    "l4_skills",
+    "l4_runs",
+    "l4_trajectories",
+    "l4_candidates",
+    "l4_archive",
+    "l4_promotions",
+    "l4_launches",
+    "l4_fts",
+    "l4_archive_fts",
+    "l3_communities",
+)
+
+#: ``vec0`` tables to drop once the extension is loaded (see
+#: :meth:`memory_system.vectors.VectorIndex._drop_retired_vec_tables`): a vtab
+#: cannot be dropped before SQLite can resolve its module.
+RETIRED_VEC_TABLES = (
+    "vec_l4_skill",
+    "vec_l4_archive",
+)
 
 # `PRAGMA journal_mode` takes a keyword, not a bound value, so the configured
 # mode is validated against this set before it is interpolated.
@@ -454,6 +300,25 @@ class Store:
                     f"database schema v{row['value']} != code v{SCHEMA_VERSION}; "
                     "this build does not migrate older stores (no legacy compatibility is promised)"
                 )
+            self._drop_retired_tables()
+
+    def _drop_retired_tables(self) -> None:
+        """Remove tables from layouts this build no longer uses.
+
+        Runs on every open and is a no-op once the tables are gone. The drops are
+        outside a transaction on purpose: ``DROP TABLE`` is itself durable, and a
+        large store would otherwise hold a write lock just to delete empty
+        structures. A store still carrying rows is dropped too -- the data has no
+        reader left in this build.
+        """
+        with self._lock:
+            for name in _DROPPED_TABLES:
+                try:
+                    self.conn.execute(f"DROP TABLE IF EXISTS {name}")
+                except sqlite3.Error:
+                    # A locked or read-only file must not stop the store from
+                    # opening; the table is dead weight either way.
+                    pass
 
     def set_meta(self, key: str, value: str) -> None:
         with self._lock:
@@ -573,6 +438,7 @@ __all__ = [
     "SCHEMA",
     "SCHEMA_VERSION",
     "VEC_TABLES",
+    "RETIRED_VEC_TABLES",
     "utcnow",
     "to_iso",
     "parse_iso",

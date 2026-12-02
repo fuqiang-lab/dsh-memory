@@ -253,7 +253,11 @@ def test_global_create_writes_the_user_skill_root(home: str, repo: str):
     from memory_system.bridge import Scope, open_memory
 
     with open_memory(Scope.from_payload({"home": home})) as memory:
-        assert memory.store.scalar("SELECT count(*) FROM l4_skills") == 0
+        tables = {
+            r["name"]
+            for r in memory.store.query("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert "l4_skills" not in tables
         assert memory.store.scalar(
             "SELECT count(*) FROM l2_episodes WHERE content_key = ?",
             (f"skill:global:{NAME}",),
@@ -274,25 +278,6 @@ def test_get_reads_the_bundle(home: str, repo: str):
     assert found["definition"]["title"] == "定位失败的测试"
     assert "修改实现文件" in found["markdown"]
     assert fail(home, repo, "skill.get", skill="不存在的技能")["code"] == "not_found"
-
-
-def test_run_records_into_the_ledger(home: str, repo: str):
-    call(home, repo, "skill.create", model_authored=True, definition=DEFINITION, name=NAME)
-    first = call(home, repo, "skill.run", skill=NAME, outcome="success")
-    assert first["success"] is True and first["runs"] == 1
-    failed = call(home, repo, "skill.run", skill=NAME, outcome="failure", error="测试仍然失败")
-    assert failed["success"] is False
-    assert failed["runs"] == 2 and failed["success_rate"] == 0.5
-    ledger = Path(home) / "l4_runs" / "proj-a" / f"{NAME}.jsonl"
-    assert ledger.is_file()
-    # Evidence follows the skill, not the repository.
-    assert not list(Path(repo).rglob("*.jsonl"))
-
-
-def test_partial_is_not_counted_as_success(home: str, repo: str):
-    call(home, repo, "skill.create", model_authored=True, definition=DEFINITION, name=NAME)
-    partial = call(home, repo, "skill.run", skill=NAME, outcome="partial")
-    assert partial["success"] is False and partial["success_rate"] == 0.0
 
 
 def test_retire_moves_the_bundle_out_of_the_scanned_root(home: str, repo: str):

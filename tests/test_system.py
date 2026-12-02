@@ -6,7 +6,7 @@ import pytest
 
 from memory_system import FactInput, MemoryConfig, MemorySystem
 from memory_system.adapters.dsh import DshMemoryPlugin
-from memory_system.adapters.turns import NormalizedEvent, ProjectResolver
+from memory_system.adapters.turns import NormalizedEvent, ProjectResolver, TurnContext
 
 
 def test_remember_persists_episode_and_facts(memory: MemorySystem, project: str):
@@ -92,7 +92,7 @@ def test_remember_only_reinforces_a_duplicate_if_the_write_lands(memory: MemoryS
 
 def test_project_registration_and_view(memory: MemorySystem):
     memory.ensure_project("p1", display_name="P1", org_id="acme")
-    assert memory.view("p1").org_id == "acme"
+    assert memory.get_project("p1").org_id == "acme"
     memory.ensure_project("p1", display_name="Renamed")
     assert memory.get_project("p1").display_name == "Renamed"
     assert memory.get_project("p1").org_id == "acme"
@@ -100,18 +100,10 @@ def test_project_registration_and_view(memory: MemorySystem):
 
 
 def test_maintenance_runs_and_is_idempotent(memory: MemorySystem, project: str):
-    from memory_system import TrajectoryStep
-
-    steps = [TrajectoryStep(action="a", tool="run_terminal"), TrajectoryStep(action="b", tool="run_terminal")]
-    for i in range(3):
-        memory.capture_trajectory(project_id=project, steps=steps, session_key=f"s{i}", intent_label="routine")
-    first = memory.run_maintenance(project_ids=[project], tasks=["consolidate"], force=True)
+    first = memory.run_maintenance(project_ids=[project], tasks=["decay"], force=True)
     assert first[0].ran and first[0].error is None
-    second = memory.run_maintenance(project_ids=[project], tasks=["consolidate"], force=True)
+    second = memory.run_maintenance(project_ids=[project], tasks=["decay"], force=True)
     assert second[0].ran
-    # Second pass must not mint a duplicate candidate.
-    skills = memory.store.query("SELECT count(*) AS n FROM l4_skills")[0]["n"]
-    assert skills == 1
 
 
 def test_maintenance_respects_cadence(memory: MemorySystem, project: str):
@@ -189,26 +181,23 @@ def test_normalized_event_session_key():
 
 
 def test_adapter_builds_turn_context(memory: MemorySystem, project: str):
-    from memory_system import SkillDefinition, Step
-
-    definition = SkillDefinition(
-        title="Git 提交", description="生成提交信息", when_to_use="提交代码时",
-        intent_labels=["git-commit"], triggers=["提交"],
-        steps=[Step(action="查看改动", tool="run_terminal"), Step(action="提交", tool="run_terminal")],
-        success_criteria="提交成功",
-    )
-    memory.add_skill(project_id=project, definition=definition, name="git-commit")
+    memory.remember(project_id=project, summary="项目使用 pytest 做测试")
     plugin = DshMemoryPlugin(memory)
-    context = plugin.build_turn_context(
-        project_id=project,
-        user_text="帮我提交一下",
-        available_tools=["run_terminal"],
-        session_key="s1",
-        turn=1,
-    )
-    rendered = context.render()
-    assert "git-commit" in rendered
-    assert context.tokens_estimated > 0
+    context = plugin.build_turn_context(project_id=project, user_text="pytest")
+    assert context.project_id == project
+    assert context.tokens_estimated >= 0
+    assert isinstance(context.render(), str)
+
+
+def test_turn_context_renders_recall(memory: MemorySystem, project: str):
+    memory.remember(project_id=project, summary="项目使用 pytest 做测试")
+    recall = memory.recall("pytest", project_id=project)
+    rendered = TurnContext(project_id=project, recall=recall).render()
+    assert "pytest" in rendered
+
+
+def test_turn_context_renders_nothing_without_recall(project: str):
+    assert TurnContext(project_id=project).render() == ""
 
 
 def test_adapter_apply_is_explicitly_unimplemented(memory: MemorySystem):

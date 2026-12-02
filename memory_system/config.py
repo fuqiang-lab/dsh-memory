@@ -205,54 +205,13 @@ class L3Config:
     traversal_edge_allowlist: tuple[str, ...] | None = None  # None = all
 
 
+#: Kept as a name so ``MemoryConfig.l4`` and existing config files keep loading;
+#: nothing in this build reads its fields. The skill registry it configured is
+#: gone (skills are files), so the knobs were removed rather than left as
+#: settings that silently do nothing.
 @dataclass(slots=True)
 class L4Config:
-    """Procedural memory: scopes, tiers, maturity, attention budget."""
-
-    # --- capacity ---
-    max_active_per_project: int = 200
-    max_candidates_per_project: int = 50
-    max_skills_global: int = 2000
-    # --- tiers ---
-    hot_tier_limit: int = 20
-    hot_min_executions_30d: int = 3
-    # --- maturity (all five must hold) ---
-    maturity_min_successes: int = 3
-    maturity_min_success_rate: float = 0.80
-    maturity_min_sessions: int = 2
-    maturity_min_step_consistency: float = 0.70
-    maturity_require_preconditions: bool = True
-    # --- merge ---
-    merge_similarity: float = 0.85
-    # --- retirement ---
-    retire_unused_days: int = 180
-    retire_window_runs: int = 10
-    retire_success_rate: float = 0.50
-    # --- matching ---
-    match_intent_weight: float = 0.40
-    match_prereq_weight: float = 0.30
-    match_semantic_weight: float = 0.20
-    match_success_weight: float = 0.10
-    match_candidate_limit: int = 12
-    match_min_score: float = 0.25
-    # --- attention budget (tokens) ---
-    index_budget_tokens: int = 500
-    detail_budget_tokens: int = 800
-    definition_budget_tokens: int = 2000
-    turn_budget_tokens: int = 3300
-    detail_max_skills: int = 2
-    # --- promotion ---
-    promotion_max_daily: int = 5
-    promotion_expiry_days: int = 90
-    promotion_reject_cooldown_days: int = 180
-    promotion_cross_project_similarity: float = 0.85
-    promotion_single_project_runs: int = 20
-    promotion_single_project_success_rate: float = 0.90
-    # --- archive ---
-    archive_hot_days: int = 90
-    archive_warm_days: int = 365
-    archive_reference_similarity: float = 0.85
-    archive_similar_similarity: float = 0.60
+    """Retained for config compatibility; no field is consumed."""
 
 
 @dataclass(slots=True)
@@ -260,10 +219,6 @@ class MaintenanceConfig:
     """Background cadence, expressed as attempts per `Maintenance.run_once`."""
 
     decay_interval_s: int = 3600
-    consolidation_interval_s: int = 3600
-    community_interval_s: int = 21600
-    archive_scan_interval_s: int = 86400
-    promotion_scan_interval_s: int = 3600
 
 
 @dataclass(slots=True)

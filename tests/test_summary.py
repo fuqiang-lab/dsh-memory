@@ -16,8 +16,10 @@ from memory_system.errors import ValidationError
 from memory_system.storage import to_iso, utcnow
 from memory_system.project_files import (
     PROJECT_SUMMARY_MARKER,
+    lessons_path,
     list_memory_files,
     memory_dir,
+    read_lessons,
     read_project_memory,
     single_file_memory_path,
 )
@@ -430,6 +432,73 @@ def test_records_are_split_into_one_file_per_day(service: DigestService, memory:
     assert info["excerpt"].index(f"## {today_day}") < info["excerpt"].index(f"## {previous_day}")
 
 
+def test_postmortems_are_written_to_the_undated_lessons_file(
+    service: DigestService, memory: MemorySystem, tmp_path: Path
+):
+    """Lessons get their own file, not a line in a day summary.
+
+    A lesson learned in August is still needed in December, but a day file is
+    capped and read newest-first, so filing a lesson under its day is how it
+    silently stops being shown. The lessons file is undated and keeps them all.
+    """
+    root = tmp_path / "repo"
+    root.mkdir()
+    memory.ensure_project("proj-lessons", display_name="Lessons", root_path=str(root))
+    memory.remember(
+        project_id="proj-lessons",
+        summary="摘要预算按整行丢弃，按字符切会把最后一条切成半句",
+        event_type="postmortem",
+    )
+    memory.remember(
+        project_id="proj-lessons",
+        summary="日文件名取 UTC 日期，本地 00:30 的记录会落到前一天文件里",
+        event_type="postmortem",
+    )
+    # These are *not* lessons: an incident names the event, a fix the work that
+    # followed. Rendering either as advice would put words in the project's mouth.
+    memory.remember(project_id="proj-lessons", summary="数据库被锁住过一次", event_type="incident")
+    memory.remember(project_id="proj-lessons", summary="加了重试", event_type="fix")
+
+    DigestService(memory).write_project_summaries(project_id="proj-lessons")
+
+    lessons = read_lessons(root)
+    assert lessons["exists"] is True
+    assert lessons["count"] == 2
+    assert "摘要预算按整行丢弃" in lessons["excerpt"]
+    assert "日文件名取 UTC 日期" in lessons["excerpt"]
+    assert "数据库被锁住过一次" not in lessons["excerpt"]
+    assert "加了重试" not in lessons["excerpt"]
+    # The file is single and undated: every lesson lives in one place.
+    assert [path.name for path in list_memory_files(root)] == [f"{utcnow():%Y-%m-%d}.md"]
+
+    # The day summary still records the postmortems as work done that day --
+    # "we wrote down what went wrong" *is* work -- and the two files answer
+    # different questions.
+    day_text = list_memory_files(root)[0].read_text(encoding="utf-8")
+    assert "摘要预算按整行丢弃" in day_text
+    assert "经验教训在 `.agents/memory/LESSONS.md`" in day_text
+
+
+def test_forgetting_every_postmortem_removes_the_lessons_file(
+    service: DigestService, memory: MemorySystem, tmp_path: Path
+):
+    """A withdrawn lesson must not stay in the file as if it still stands."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    memory.ensure_project("proj-lessons-gone", display_name="Gone", root_path=str(root))
+    kept = memory.remember(
+        project_id="proj-lessons-gone", summary="先读代码再断言", event_type="postmortem"
+    )
+    DigestService(memory).write_project_summaries(project_id="proj-lessons-gone")
+    assert read_lessons(root)["exists"] is True
+
+    MemoryNotepad(memory).forget(kept["memory_id"])
+    DigestService(memory).write_project_summaries(project_id="proj-lessons-gone")
+
+    assert not lessons_path(root).exists()
+    assert read_lessons(root)["exists"] is False
+
+
 def test_bridge_memory_add_refreshes_the_project_markdown(tmp_path: Path):
     """A write through the bridge must update the checkout's own file.
 
@@ -583,6 +652,13 @@ def test_bridge_project_context_returns_memory_excerpt_and_rules(tmp_path: Path)
     assert [rule["name"] for rule in result["rules"]] == ["alpha-rule", "zeta-rule"]
     assert result["rules"][0]["content"] == "正文1"
     assert result["rules_truncated"] is False
+    # The lessons are a separate read with its own budget: the host must be able
+    # to spend prompt tokens on "what to avoid" without them competing with the
+    # day excerpt for the same allowance.
+    assert Path(result["lessons"]["path"]) == lessons_path(repo)
+    assert result["lessons"]["exists"] is False
+    assert result["lessons"]["excerpt"] == ""
+    assert result["lessons"]["count"] == 0
     # The file exists, so the database fallback is deliberately not consulted.
     assert result["recent"] == []
 
@@ -596,6 +672,49 @@ def test_bridge_project_context_returns_memory_excerpt_and_rules(tmp_path: Path)
     assert limited["ok"], limited
     assert len(limited["result"]["rules"]) == 1
     assert limited["result"]["rules_truncated"] is True
+
+
+def test_bridge_project_context_surfaces_the_lessons_file(tmp_path: Path):
+    """A lesson reaches the prompt even from a project with no day record yet."""
+    repo = tmp_path / "checkout"
+    (repo / ".git").mkdir(parents=True)
+    home = str(tmp_path / "mem")
+
+    remembered = handle(
+        {
+            "id": "1",
+            "command": "memory.remember",
+            "payload": {
+                "home": home,
+                "cwd": str(repo),
+                "summary": "按字符截断摘要会把最后一条切成半句，改为整行丢弃",
+                "event_type": "postmortem",
+            },
+        }
+    )
+    assert remembered["ok"], remembered
+
+    response = handle(
+        {"id": "2", "command": "project.context", "payload": {"home": home, "cwd": str(repo)}}
+    )
+    assert response["ok"], response
+    lessons = response["result"]["lessons"]
+    assert lessons["exists"] is True
+    assert lessons["count"] == 1
+    assert "整行丢弃" in lessons["excerpt"]
+    # The lesson is not duplicated into the day excerpt's budget: the day file
+    # reports the postmortem as work, the lessons file carries it as advice.
+    assert Path(lessons["path"]) == lessons_path(repo)
+
+    capped = handle(
+        {
+            "id": "3",
+            "command": "project.context",
+            "payload": {"home": home, "cwd": str(repo), "lessons_chars": 5},
+        }
+    )
+    assert capped["ok"], capped
+    assert capped["result"]["lessons"]["truncated"] is True
 
 
 def test_bridge_project_context_falls_back_to_recent_work(tmp_path: Path, monkeypatch):

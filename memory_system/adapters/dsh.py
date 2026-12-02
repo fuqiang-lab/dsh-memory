@@ -35,10 +35,9 @@ Mapping to the memory core (one-liners, for the future implementation)::
 
     session/event(user/message)  -> captures an L2 episode candidate
                                  -> memory.remember(...) when the turn settles
-    session/event(tool/result)   -> trajectory step
-    turn/end                     -> capture_trajectory(...) + record_skill_run(...)
+    turn/end                     -> (no skill-run telemetry: skill.run is gone)
     agent/created                -> anchors.capture(agent=..., session_id=...)
-    UserPromptSubmit (inject)    -> memory.prepare_turn(...) + TurnContext.render()
+    UserPromptSubmit (inject)    -> memory.recall(...) + TurnContext.render()
 
 Not implemented on purpose: hook wiring, tool schemas, client UI, config schema.
 """
@@ -46,7 +45,6 @@ Not implemented on purpose: hook wiring, tool schemas, client UI, config schema.
 from __future__ import annotations
 
 from ..anchors import Anchor
-from ..l4 import Disclosure
 from ..system import MemorySystem
 from .turns import NormalizedEvent, ProjectResolver, TurnContext
 
@@ -92,19 +90,9 @@ class DshMemoryPlugin:
         *,
         project_id: str,
         user_text: str,
-        available_tools: list[str],
-        session_key: str | None,
-        turn: int | None,
         recall_query: str | None = None,
     ) -> TurnContext:
         """The one transformation that is fully specified by this package."""
-        disclosure: Disclosure = self.memory.prepare_turn(
-            project_id=project_id,
-            user_text=user_text,
-            available_tools=available_tools,
-            session_key=session_key,
-            turn=turn,
-        )
         recall = (
             self.memory.recall(recall_query, project_id=project_id, mode="auto")
             if recall_query
@@ -112,8 +100,6 @@ class DshMemoryPlugin:
         )
         return TurnContext(
             project_id=project_id,
-            skills=disclosure,
             recall=recall,
-            soft_skill_names=list(disclosure.soft),
-            tokens_estimated=disclosure.tokens_total,
+            tokens_estimated=getattr(recall, "tokens_estimated", 0) if recall else 0,
         )

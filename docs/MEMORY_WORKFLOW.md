@@ -89,13 +89,22 @@ session/disposed ──reviewSessionEnd───────▶ memory.remember(
 
 `tools.js:186-207` → bridge `memory.recall`（`bridge.py:874-889`）→ `MemorySystem.recall` → `Retriever.search`（`retrieval.py:232-309`）：
 
-1. **路由**：纯启发式，`point / relational / global / temporal`；relational/global 走 deep，fast 路径命中少于 3 条也补 deep（`retrieval.py:176-202, 274-289`）。
+1. **路由标记**：纯启发式，`point / relational / global / temporal`，只写进 `RoutePlan.reasons` 供观测，不改变执行路径（deep path 已删除，见 §4.4.1）。
 2. **L2 必跑**：向量 kNN + FTS5 词法命中，按 `similarity * (0.2 + 0.8 * retention)` 重排（`l2.py:392-507`）。
 3. **L3 快路径**：实体向量/词法种子 → 有界多跳扩展 → 路径打分（`retrieval.py:312-377`）。
-4. **L3 深路径**：Personalized PageRank、社区摘要、确定性重写。
-5. **RRF 融合**：快路径权重 1.0，深路径 0.8（`retrieval.py:292-297, 767-785`）。
+4. **RRF 融合**：L2 与 L3 两个列表按倒数排名融合。
 6. **预算裁剪**：默认 2000 tokens，优先裁 L2（`retrieval.py:743-756`）。
 7. **返回即强化**：被返回的 L2 条目 `access_count + 1`、`last_access` 刷新（`l2.py:497-507`、`l2.py:287-324`）。
+
+#### deep path 为什么被删除
+
+`plan.explicit` 只在 `mode="deep"` 时为真，而唯一的工具入口 `memory_recall`（`tools.js:254`）从不传 `mode`，
+`bridge.py:906` 默认 `auto`；即使路由判为 `global` / `temporal`，`retrieval.py` 也会在没有 fast 命中时才补 deep。
+PPR 产出的事实因此在融合阶段（`retrieval.py:301-302`）被丢弃——写了却没有读取方。
+
+线上图谱也不支持它：645 个实体、331 条边、平均度 1.03、0 个孤立点、16 个社区（语义上无意义的簇）。
+多跳扩展没有可去之处。因此 `_deep_path` / `_ppr_facts` / `_iterative_rewrites` / `_communities_for` 与 `communities.py`、
+`l3_communities` 表全部删除，`recall` 的 mode 收敛为 `auto` / `fast`。
 
 #### `memory_search` 与 `memory_recall` 的差别
 
@@ -279,8 +288,9 @@ L3 写时校验顺序（`l3.py:512-619`）：
 
 - 基础：`meta`、`projects`、`events`、`anchors`
 - L2：`l2_episodes`、`l2_fts`（FTS5）、`vec_l2`（sqlite-vec `vec0`）
-- L3：`l3_entities`、`l3_edges`、`l3_changes`、`l3_change_sources`、`l3_communities`、`l3_entities_fts`、`vec_l3_entity`
-- L4：`l4_skills`（仅程序化 API 与旧库迁移使用）、`l4_runs`、`l4_trajectories`、`l4_candidates`、`l4_archive`、`l4_promotions`、`vec_l4_skill`、`vec_l4_archive`。**模型生成的技能不在这几张表里**：项目技能是 `<项目根>/.agents/skills/<name>/SKILL.md`，全局技能是 `~/.agents/skills/<name>/SKILL.md`，执行记录在 `<memoryHome>/l4_runs/<项目>/<name>.jsonl`；每次创建只留一条 L2 审计记录。
+- L3：`l3_entities`、`l3_edges`、`l3_changes`、`l3_change_sources`、`l3_entities_fts`、`vec_l3_entity`
+- 技能不建表：项目技能是 `<项目根>/.agents/skills/<name>/SKILL.md`，全局技能是 `~/.agents/skills/<name>/SKILL.md`；每次创建只留一条 L2 审计记录。
+- 已删除的表：`l3_communities` 与 7 张 `l4_*`（`l4_skills` / `l4_runs` / `l4_trajectories` / `l4_candidates` / `l4_archive` / `l4_promotions` / `l4_launches`）及对应 FTS/向量表。旧库在 `_init_schema()` 里由 `_drop_retired_tables()` 逐个 `DROP TABLE IF EXISTS`，打不开就跳过，不会因为残留表而启动失败。
 - 摘要：`memory_digests`
 
 `meta` 中保存：
@@ -330,7 +340,7 @@ score = similarity * (0.2 + 0.8 * R)
 
 - **检索时实时计算 R**，所以衰减立即影响召回排序与过滤；
 - `state` 列只是缓存，由 `refresh_states()` 批量刷新（`l2.py:335-367`）；
-- 插件每 `maintenanceIntervalMs`（默认 10 分钟）调用一次桥接命令 `maintenance.run`，Python 侧按 `MaintenanceConfig` 的间隔（decay/consolidate/promotions 1h、communities 6h、archive_scan 24h）决定这次真正跑哪些任务（`maintenance.py:90-161`）。所以 `state` 列现在会自动跟上，早到的 tick 只是一次空调用。
+- 插件每 `maintenanceIntervalMs`（默认 10 分钟）调用一次桥接命令 `maintenance.run`，Python 侧按 `MaintenanceConfig.decay_interval_s`（默认 1h）决定这次是否真的跑 `decay`——现在只剩这一个任务。所以 `state` 列会自动跟上，早到的 tick 只是一次空调用。
 - 召回默认只返回 active，所以长时间不访问的记忆会从默认 recall 消失；但 `.agents/memory/` 的日文件与全局摘要的取材**不看衰减状态**，只排除遗忘/替代项，因此工作记录仍会保留。
 
 ---
@@ -344,8 +354,8 @@ score = similarity * (0.2 + 0.8 * R)
 | 告诉模型「什么时候值得存」 | 工具描述（`skill_create` schema） | `tools.js:390-482` |
 | 展示**全局**技能 | **DSH 自己的技能目录**扫 `~/.agents/skills`，与项目技能一起出现在 `available_skills` | DSH 侧，不在本仓库 |
 | 展示**项目**技能 | **DSH 自己的 `skill-filesystem` 提供者**扫 `<项目根>/.agents/skills`（rank 200）与 `.dsh/skills`（rank 100） | DSH 侧，不在本仓库 |
-| 保存 / 查看 / 记录执行 / 退役 | 模型调用 `skill_*` 工具 | `tools.js:390-560` |
-| 落盘、退役、台账 | Python 核心 | `project_skills.py`（`create` / `discover` / `retire` / `append_run`）、`bridge.py:989-1389` |
+| 保存 / 查看 / 退役 | 模型调用 `skill_*` 工具 | `tools.js:390-560` |
+| 落盘、退役 | Python 核心 | `project_skills.py`（`create` / `discover` / `resolve` / `retire`）、`bridge.py` 的 `skill.create` / `skill.list` / `skill.get` / `skill.index` / `skill.retire` |
 
 **为什么技能不写库**：`.agents/skills/<name>/SKILL.md` 是跨工具的约定目录，DSH 会把它变成会话技能（`available_skills` + `skill` 工具），人和别的工具读同一个文件，技能随仓库进版本库。全局技能同理，放在 `~/.agents/skills`，所有项目共享。写进数据库意味着模型必须专门调工具才能看到，且换一个 harness 就失传。
 
@@ -387,12 +397,9 @@ score = similarity * (0.2 + 0.8 * R)
 - **退役**：把目录移进对应根下的 `.retired/<name>/`（DSH 的一层扫描看不见它，文件还在，挪回来就恢复）。
   项目技能退到 `<项目根>/.agents/skills/.retired`，全局技能退到 `~/.agents/skills/.retired`；
   退役全局技能同样需要用户同意（走同一个 `dsh-memory:skill-scope` 问题）。
-- **执行证据**：追加到 `<memoryHome>/l4_runs/<项目>/<name>.jsonl`（**不进仓库**，
-  否则 `git status` 会被日志污染）；全局技能记在保留作用域 `_global` 下。`skill_run` 返回滚动窗口内的成功率。
-- **旧数据迁移**：`migrate.export_project_skills` 把库里遗留的 project 行写成 bundle，
-  把 `l4_runs` 里的历史执行记录搬进台账，**最后**才删行 + FTS + 向量——顺序反了就会丢记录。
-  没有给名字的行会带 reason 留在库里，不会被猜一个名字改掉。旧的 `org` / `sys` 行不再被桥接命令读取；
-  升级时可手动把需要的技能重建为 `~/.agents/skills` 下的文件，再删除旧行。
+- **没有执行台账**：`skill_run` 工具与 `<memoryHome>/l4_runs` 台账已移除，技能运行不产生任何记录。
+  台账曾经写过真实内容（例如某技能为何多出第 5b 步），但没有任何读取方——没有排名、没有退役决策、
+  没有归档逻辑读它——所以连同内容一起删除。判断技能是否需要更新，靠 `skill_get` 读正文自行比对。
 - 技能**定义**不进入 L2 / L3 / 摘要：`memory_search`、`memory_recall`、全局摘要与 Markdown 导出都不含技能定义；
   创建动作的 L2 审计记录只回答“何时、从哪个项目、存到哪个文件”。
 
@@ -522,17 +529,15 @@ python -m memory_system memory.recall '{\"home\":\"C:\\\\temp\\\\mem\",\"cwd\":\
 3. ~~心跳按 `turn/start` 计数，不是按模型 step~~（已修）
    代码曾监听 `turn/start`，而提示词写的是“已过 N 个回合”，于是一个跑 30 次工具调用的长回合只算 1 步，提醒在最该出现时沉默。现在改听 `step/start`（`index.js` 心跳 section），文案随之改为“个模型步”。回归检查：`node dsh-memory-plugin/selfcheck.js`。
 
-4. **L4：项目技能与全局技能都是文件**
-   Python 侧原本就有完整的 skills / trajectories / governance，插件现在通过桥接命令
-   `skill.index` / `skill.list` / `skill.create` / `skill.get` / `skill.run` / `skill.retire`
+4. **项目技能与全局技能都是文件**
+   插件通过桥接命令 `skill.index` / `skill.list` / `skill.create` / `skill.get` / `skill.retire`
    接入的是：**项目技能写进 `<项目根>/.agents/skills/<name>/SKILL.md`**（DSH 自己的
    `skill-filesystem` 提供者扫描它、模型用原生 `skill` 工具加载），**全局技能写进 `~/.agents/skills`**，
    由 DSH 技能目录列出（`available_skills`），创建/退役全局技能要求用户明确同意：宿主先从
    `ask_user_question`（问题 id `dsh-memory:skill-scope`）取得真实答复，才给桥接传 `host_approved=true`。
-   桥接层不再读写 `l4_skills` 的全局行。轨迹归纳（`prepare_turn` / `capture_trajectory`）、备份归档
-   （`SkillArchive`）与晋升仍未接入；`memory_system/adapters/dsh.py` 仍是接口桩。
-   `promotions` 的两个扫描器读的是库里的 project 行，因此模型写入文件后通常为空
-   （`maintenance` 返回带 `note`）。
+   `SkillRegistry` / `skills.py` / `maturity.py` / `governance.py`、7 张 `l4_*` 表、轨迹归纳
+   （`prepare_turn` / `capture_trajectory`）、备份归档（`SkillArchive`）、晋升流程与执行台账
+   （`skill.run` / `l4_runs`）**都已删除**：它们没有读取方。`memory_system/adapters/dsh.py` 仍是接口桩。
 
 5. ~~**后台维护没有调度者**~~（已修）
    `Maintenance` 仍是“宿主 tick 驱动”，但插件现在自己就是那个 tick：每 `maintenanceIntervalMs` 调一次 `maintenance.run`，任务按各自的间隔自限（见 4.4 关键事实）。`decay` 会刷新 `state` 列，列表与召回不再长期互相矛盾；召回仍实时计算 R。

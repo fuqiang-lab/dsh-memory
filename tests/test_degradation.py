@@ -205,7 +205,6 @@ def test_knn_scope_smaller_than_k_terminates_below_the_backend_limit():
 def test_exact_scan_fallback(monkeypatch):
     from memory_system.vectors import VectorIndex
 
-
     monkeypatch.setattr(
         VectorIndex, "_try_sqlite_vec", lambda self: setattr(self, "_load_error", "simulated missing")
     )
@@ -220,47 +219,13 @@ def test_exact_scan_fallback(monkeypatch):
         result = system.recall("sqlite fallback recall", project_id="fb")
         assert len(result.episodes) == 1
         assert len(result.facts) == 1
-        definition = SkillDefinition(
-            title="t", description="d", when_to_use="w", intent_labels=["x"], triggers=["x"],
-            steps=[Step(action="a", tool="run_terminal"), Step(action="b", tool="run_terminal")],
-            success_criteria="ok",
+        hits = system.store.vectors.knn(
+            "l2", [1.0] + [0.0] * (system.store.vectors.dim - 1)
         )
-        system.add_skill(project_id="fb", definition=definition, name="fb-skill")
-        matches = system.skills.match(
-            view=system.view("fb"), user_text="x", intent_labels=["x"]
-        )
-        assert [m.skill.name for m in matches] == ["fb-skill"]
-        assert system.archive.search("d")
+        ords = [int(r["ord"]) for r in system.store.query("SELECT ord FROM l2_episodes")]
+        assert [rid for rid, _ in hits] == ords
     finally:
         system.close()
-
-
-def test_match_issues_one_vector_query(memory: MemorySystem, project: str):
-    """Scoring must not scale its index queries with the number of skills."""
-    for i in range(40):
-        memory.add_skill(
-            project_id=project,
-            definition=SkillDefinition(
-                title=f"技能 {i}", description=f"处理第 {i} 类任务", when_to_use="处理任务时",
-                intent_labels=[f"task-{i}"], triggers=[f"任务{i}"],
-                requires_tools=["run_terminal"],
-                steps=[Step(action="一", tool="run_terminal"), Step(action="二", tool="run_terminal")],
-                success_criteria="完成",
-            ),
-            name=f"skill-{i}",
-        )
-    calls = {"n": 0}
-    original = memory.store.vectors.knn
-
-    def counting(*args, **kwargs):
-        calls["n"] += 1
-        return original(*args, **kwargs)
-
-    memory.store.vectors.knn = counting
-    memory.skills.match(view=memory.view(project), user_text="帮我处理任务3 任务4",
-                        context=_ctx(tools=("run_terminal",)))
-    # One query for semantic scores; the count must not track the 40 candidates.
-    assert calls["n"] <= 3
 
 
 def _ctx(tools=(), entities=(), environment=None):

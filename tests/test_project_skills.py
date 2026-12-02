@@ -9,7 +9,6 @@ and keep run evidence out of the repository.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -225,39 +224,3 @@ def test_retire_twice_keeps_both_bundles(project_root: Path):
 def test_retire_unknown_skill_is_a_not_found(project_root: Path):
     with pytest.raises(NotFoundError):
         project_skills.retire(project_root, "nope")
-
-
-# ── run ledger ──────────────────────────────────────────────────────────
-
-
-def test_runs_are_recorded_outside_the_repository(tmp_path: Path, project_root: Path):
-    home = tmp_path / "dsh-home"
-    project_skills.create(project_root, make_definition(), name="ledger")
-    first = project_skills.append_run(home, "proj-a", "ledger", outcome="success", success=True)
-    second = project_skills.append_run(
-        home, "proj-a", "ledger", outcome="failure", success=False, error="测试仍失败"
-    )
-    assert first["runs"] == 1 and first["success_rate"] == 1.0
-    assert second["runs"] == 2 and second["success_rate"] == 0.5
-
-    ledger = home / "l4_runs" / "proj-a" / "ledger.jsonl"
-    assert ledger.is_file()
-    records = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert [r["outcome"] for r in records] == ["success", "failure"]
-    assert records[1]["error"] == "测试仍失败"
-    # Nothing was written into the repository besides the skill bundle itself.
-    assert not list(project_root.rglob("*.jsonl"))
-
-
-def test_success_rate_uses_the_rolling_window(tmp_path: Path):
-    home = tmp_path / "dsh-home"
-    for index in range(5):
-        project_skills.append_run(home, "proj-a", "window", outcome="success", success=index > 0)
-    stats = project_skills.run_stats(home, "proj-a", "window", window=3)
-    assert stats["runs"] == 5 and stats["window"] == 3
-    assert stats["success_rate"] == 1.0
-
-
-def test_run_stats_for_an_unused_skill_is_empty_not_an_error(tmp_path: Path):
-    stats = project_skills.run_stats(tmp_path / "dsh-home", "proj-a", "never-run")
-    assert stats["runs"] == 0 and stats["success_rate"] is None

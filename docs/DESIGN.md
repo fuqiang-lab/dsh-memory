@@ -1,6 +1,6 @@
 # DSH Memory — 系统设计
 
-本文档描述 `memory-system` 的架构、接口契约，以及**与原始设计方案不一致之处**。实现代码在 `memory_system/`，测试在 `tests/`（331 项，全部通过）。
+本文档描述 `memory-system` 的架构、接口契约，以及**与原始设计方案不一致之处**。实现代码在 `memory_system/`，测试在 `tests/`（298 项，全部通过）。
 
 > 目标 Agent 是 DeepSeek Harness，但核心不依赖 DSH：没有任何 `memory_system.*` 模块 import `@deepseek-ai/*`。宿主接入通过 `memory_system/adapters/turns.py` 定义的端口完成。
 
@@ -21,12 +21,11 @@
                    └────────┬─────────┘
       ┌──────────┬──────────┼───────────┬─────────────┬──────────────┐
       ▼          ▼          ▼           ▼             ▼              ▼
-   L0          L1           L2          L3            L4         maintenance
-anchors.py  (接口)      l2.py       l3.py        l4.py         maintenance.py
- 指针      外部实现   episodic    retrieval.py  skills.py
-                       decay     communities.py maturity.py
-                                  governance.py
-                        └────────┴───────────────┴──────────────┘
+   L0          L1           L2          L3                      maintenance
+anchors.py  (接口)      l2.py       l3.py                   maintenance.py
+ 指针      外部实现   episodic    retrieval.py
+                       decay
+                        └────────┴───────────────────────┘
                             storage.py (SQLite + FTS5 + vec0)
                             embedding.py / cache.py / text.py
 ```
@@ -40,8 +39,8 @@ anchors.py  (接口)      l2.py       l3.py        l4.py         maintenance.py
 | L0 | `anchors.py` | 会话锚点（指针，**不含原文**） | 不可删 |
 | L1 | — | 工作记忆，由宿主维护 | 会话结束即消失 |
 | L2 | `l2.py` | 情景记忆，Ebbinghaus 衰减 | 降权，**永不物理删除** |
-| L3 | `l3.py`, `retrieval.py`, `communities.py` | 语义图，双时间轴 | 关闭有效区间，保留历史 |
-| L4 | `l4.py`, `skills.py`, `maturity.py`, `governance.py` | 程序性技能 | 归档到全局备份池 |
+| L3 | `l3.py`, `retrieval.py` | 语义图，双时间轴；只做 fast-path 事实查找 | 关闭有效区间，保留历史 |
+| 技能 | `l4.py`, `project_skills.py` | 程序性技能定义与文件读写（技能本体是 `SKILL.md`，不入库） | 目录移进 `.retired/` |
 
 ---
 
@@ -59,7 +58,7 @@ anchors.py  (接口)      l2.py       l3.py        l4.py         maintenance.py
 
 向量后端：优先 `sqlite-vec` 的 `vec0` 虚表；不可用时自动退化为纯 Python 精确扫描（`backend: "exact"`），功能完整、只是慢。已由 `tests/test_degradation.py::test_exact_scan_fallback` 覆盖。
 
-**例外：程序性技能是文件。** 模型生成的技能（项目级 `<repo>/.agents/skills`、全局级 `~/.agents/skills`）不进入这个库：DSH 的原生技能目录会把它们变成会话技能，人和别的工具读同一个文件，换 harness 也不失传。库里只留一条 L2 创建审计记录；`l4_skills` 表仅服务于程序化 API 与旧库迁移。
+**例外：程序性技能是文件。** 模型生成的技能（项目级 `<repo>/.agents/skills`、全局级 `~/.agents/skills`）不进入这个库：DSH 的原生技能目录会把它们变成会话技能，人和别的工具读同一个文件，换 harness 也不失传。库里只留一条 L2 创建审计记录；`l4_skills` 表已随 L4 登记层一并删除，旧库再打开时自动丢弃。
 
 嵌入维度在数据库首次创建时写入 `meta.embedding_dim`，此后换模型会直接报错而不是静默产生垃圾相似度 —— 换模型等于重建库。
 
@@ -75,13 +74,8 @@ anchors.py  (接口)      l2.py       l3.py        l4.py         maintenance.py
 |---|---|---|
 | `ensure_project(project_id, ...)` | 注册/刷新项目 | 会话开始 |
 | `remember(...)` | **一次写入 = 1 个情节 + N 条事实** | 一轮对话结束后 |
-| `recall(query, project_id=...)` | 混合检索（fast / deep / auto） | 提问时 |
+| `recall(query, project_id=...)` | 混合检索（fast / auto） | 提问时 |
 | `explain(edge_id=...)` | 追溯 L3 → L2 → L0 | 用户问"凭什么" |
-| `prepare_turn(...)` | L4 三级渐进披露 + 预算 | 每轮开始 |
-| `add_skill / load_skill / record_skill_run` | 技能生命周期 | 运维 / 执行后 |
-| `capture_trajectory(...)` | 记录原始执行轨迹 | 一轮结束 |
-| `review_candidates / accept_candidate / reject_candidate` | 成熟度候选审核 | 人工 |
-| `pending_promotions / decide_promotion` | 跨项目提升审批 | 人工 |
 | `run_maintenance(...)` | 后台批处理 | 定时器 |
 | `stats(project_id)` | 可观测性 | 诊断 |
 
@@ -134,31 +128,27 @@ L3.retract_dependents(launch_key, absent_tools) -> list[str]
 世界态（`valid_from`/`valid_to`/置信度/证据 episode）以 `prior` 快照保留在
 `l3_changes` 的 `edge.created` 审计明细里，历史不会被改写。
 
-### 3.4 L4 契约
+### 3.4 技能契约
+
+技能**没有库层契约**：定义只存在于 `SKILL.md`，读写都走 `project_skills` 的文件护栏。
 
 ```python
-skills.prepare_turn(*, view, user_text, context, intent_labels, loaded_skill_ids) -> Disclosure
-skills.match(*, view, user_text, context, intent_labels) -> list[SkillMatch]
-skills.record_run(skill_id, RunRecord(...)) -> str
-trajectories.record(project_id, steps, ...) -> Trajectory | None
-trajectories.evaluate(project_id) -> list[MaturityEvidence]
-trajectories.mature(project_id) -> list[dict]
-archive.search(text, ...) -> list[ArchiveHit]
-promotions.propose() -> list[Promotion]
+project_skills.create(root, definition, *, name) -> SkillFile
+project_skills.discover(root) -> list[SkillFile]
+project_skills.resolve(root, reference) -> SkillFile
+project_skills.retire(root, name) -> SkillFile
 ```
 
-**注意力预算**：索引 500 / 明细 800 / 完整定义 2000 / 单轮合计 ≤ 3300 tokens。超预算时按 `index → detail → definition` 顺序逐级裁剪并记录 `degraded` 原因，绝不截断到半句话。
+**唯一的使用路径**是 DSH 自己的技能目录：项目技能 `<repo>/.agents/skills/<name>/SKILL.md`，全局技能 `~/.agents/skills/<name>/SKILL.md`。模型用原生 `skill` 工具加载，人和别的工具读同一个文件。桥接只提供 `skill.create` / `skill.list` / `skill.get` / `skill.index` / `skill.retire`。
 
-**三级渐进披露**：
-1. 索引行（`- name · triggers · 摘要`，单行、无步骤）
-2. 匹配技能的明细（何时使用、前置、步骤标题）
-3. 完整定义（仅当模型显式 `load_skill`）
+**作用域**：只有 `project` 与 `global`。创建与退役全局技能都需要用户明确同意：宿主先从 `ask_user_question`（问题 id `dsh-memory:skill-scope`）取得真实答复，才给桥接传 `host_approved=true`；该标记由宿主签字，模型无法自我声明。
 
-**匹配打分**：`0.4·intent + 0.3·prereq + 0.2·semantic + 0.1·success`。前置不满足（工具不可用）时分数乘 0.45 —— 技能必须**可执行**才有资格被推荐。
+**以下 L4 机制已移除**（连同 `skills.py` / `maturity.py` / `governance.py` / `SkillRegistry` 与 7 张 `l4_*` 表）：
 
-**作用域**：记忆库里的技能行只用于 `project`（程序化 API）；模型/桥接路径的项目技能与全局技能都是 `.agents/skills` 文件，全局文件在 `~/.agents/skills`。`SkillRegistry.create` 拒绝新的 `org` / `sys` 写入，桥接层也不读写全局 `l4_skills` 行；旧行只保留给迁移。创建与退役全局技能都需要用户明确同意：宿主先从 `ask_user_question`（问题 id `dsh-memory:skill-scope`）取得真实答复，才给桥接传 `host_approved=true`；该标记由宿主签字，模型无法自我声明。
-
-**成熟度 ≠ 运行状态**：运行状态是 `candidate → active → retired`；"mature" 只表示轨迹证据满足五个条件（≥3 次成功、≥2 个会话、步骤一致性 ≥0.6、有前置条件、非单步）。步骤一致性在**同一 signature 的全部变体之间**计算（组内取众数 variant 作代表键）—— 变体是单条轨迹精确工具序列的哈希，按它分组等于每组与自身比较，不允许失败。成熟的轨迹变成 `candidate` 技能，**必须经用户审核**才 `active`。
+- 三级渐进披露与注意力预算（索引 / 明细 / 完整定义）——DSH 的技能目录本身就是索引，重复渲染只会让同一技能看起来像两个；
+- 技能打分匹配（`0.4·intent + 0.3·prereq + 0.2·semantic + 0.1·success`）——没有调用方；
+- 轨迹采集、成熟度评估、候选审核、跨项目提升、`SkillArchive` 备份池——没有宿主接线，表恒空；
+- 执行台账 `l4_runs`（`skill.run`）——写过真实内容（例如某技能为何多出第 5b 步），但没有任何读取方，用户确认直接删除，不保留内容。
 
 ---
 
@@ -182,15 +172,21 @@ promotions.propose() -> list[Promotion]
 
 实现为**本地确定的子查询展开**：从种子实体出发，按已注册关系生成结构化子查询（`head --rel--> ?`、`? --rel--> tail`），无模型调用。若确需语义改写，应在**写入期**离线生成候选改写并缓存，而不是检索期现算。
 
+**结局：该机制整体已删除。** 改写只在 deep path 里被调用，而 deep path 从唯一的工具入口不可达（见 D9）。
+
 ### D4 · 扩散激活用 PPR 代替 BFS
 
 原设计的逐跳 BFS 在同一子图上反复扩展，代价随跳数指数增长且难以设预算。改为带重启的 PageRank（`α=0.15`，节点上限 400），单次迭代成本可控，且天然按重要性排序。已实测 deep path p50 13ms（预算 2000ms）。
+
+**结局：PPR 已删除。** 它的输出总被丢弃（D9），且线上图谱平均度只有 1.03，多跳扩展没有可去之处。
 
 ### D5 · "LLM 自动生成技能正文" 改为轨迹挖掘
 
 原设计让模型读历史后直接写技能。问题是模型会**编造**从未执行过的步骤，而技能的价值恰恰在于"被验证过的可复现序列"。
 
 改为 `maturity.py`：只从真实执行轨迹中归纳，五个条件全部满足才产出 `candidate`，且**未经用户审核不可执行**。这是"诚实的技能"与"看起来像技能的幻觉"之间的分界。
+
+**结局：轨迹归纳已删除。** 宿主从未采集轨迹，五个条件永无输入，`l4_trajectories` / `l4_candidates` 恒为空。现在的做法是模型把**已经跑通**的步骤直接写成 `SKILL.md`，并由 `skill_create` 的工具描述约束门槛。
 
 ### D6 · token 预算必须本地估算
 
@@ -204,25 +200,27 @@ DSH 插件拿不到任意会话原文，因此锚点**可存、可传，但系�
 
 工作记忆是上下文窗口本身，系统不复制一份。L2 写入的时机由宿主决定（通常一轮结束）。
 
-### D9 · 归档池不参与运行时检索
+### D9 · deep path 与社区摘要整体删除
 
-原设计把归档描述为"可被检索的备用池"。实现中 `SkillArchive` **只用于写入期去重**（新建技能时判断 `new / reference / similar`）与项目删除后的保留，`prepare_turn` 与 `match` 永不读取它 —— 否则一个已退役的流程会在无关项目里被重新推荐。
+deep path（PPR 扩散、社区摘要、确定性重写）本来只在 `mode="deep"` 时可达，但唯一的工具入口 `memory_recall`（`dsh-memory-plugin/tools.js`）从不传 `mode`，桥接层默认 `auto`；路由结果是 `point` 时仍会走 fast，而 PPR 产出的 `facts` 在融合阶段因为没有 fast 侧对应项被**直接丢弃**。也就是说这条路径写了很多、读不到结果。线上图谱也证实没有必要：645 个实体、331 条边、平均度 1.03，社区检测产出 16 个语义上无意义的簇。
 
-### D10 · 提升推荐由用户决定，系统只做记账
+结论：整条 deep path 与 `communities.py`、`l3_communities` 表一并删除。路由仍然计算 `point / relational / global / temporal`，但只作为 `RoutePlan.reasons` 记录，不再改变执行路径。
 
-`PromotionService` 每天最多 book N 条（默认 3），逾期失效，被拒绝的簇在静默期内不再重复打扰。系统**从不**自动创建全局技能；用户接受后写入 `~/.agents/skills/<name>/SKILL.md`，并把决策记进 `l4_promotions`。
+### D10 · 技能登记层整体删除
+
+`SkillRegistry` / `skills.py` / `maturity.py` / `governance.py`、7 张 `l4_*` 表、轨迹采集与候选审核、跨项目提升、`SkillArchive`、执行台账 `l4_runs` 全部移除。原因是它们没有读取方：插件不采集轨迹，表恒为空，台账只有 `skill_run` 写入而没有任何统计或退役决策消费它。技能的唯一定义回到 `SKILL.md`，唯一的索引回到 DSH 自己的技能目录。
 
 ---
 
 ## 5. 性能实测
 
-1200 条 L2 情节 + 114 个实体 + 237 条边 + 120 个技能，Windows / Python 3.14：
+1200 条 L2 情节 + 114 个实体 + 237 条边，Windows / Python 3.14：
 
 | 路径 | p50 | p95 | max | 预算 |
 |---|---|---|---|---|
 | fast path | 5.4 ms | 5.7 ms | 13.5 ms | 200 ms |
-| deep path (PPR) | 13.0 ms | 14.3 ms | 14.4 ms | 2000 ms |
-| `prepare_turn` | 4.6 ms | 5.0 ms | 5.2 ms | 300 ms |
+
+（deep path 与 `prepare_turn` 两行已删除：两个路径都不再存在。）
 
 写入：1200 条 L2 情节 0.87s；237 条 L3 边 0.04s。
 
@@ -236,8 +234,7 @@ DSH 插件拿不到任意会话原文，因此锚点**可存、可传，但系�
 
 1. **哈希嵌入只有词法能力（默认后端）。** 默认 `HashEmbedding` 零依赖、可复现，但无法理解同义改写。生产环境应使用 `embedding_preset="qwen3"`（Qwen3-Embedding-0.6B，1024 维），见 §6.1。
 2. **单写入者。** 见 D1。
-3. **社区摘要是抽取式的**，不是生成式的；质量上限取决于节点命名。
-4. **成熟度依赖真实轨迹**，冷启动阶段 L4 几乎为空 —— 这是设计意图，不是缺陷。
+3. **L3 只做 fast-path 事实查找。** 没有多跳推理、没有社区摘要、没有查询改写；稀疏图上这些能力本就没有输入。
 5. **无跨库同步**。多机协作需要额外的复制层，当前未实现。
 6. **`retract_dependents` 按 `launch_key` + 缺失工具匹配**，属于启发式；若观测上下文记录不全会漏判，宁漏不误删。
 
@@ -306,22 +303,18 @@ memory_system/
   anchors.py       L0
   l2.py            L2
   l3.py            L3 图
-  retrieval.py     路由 / 快慢路径 / RRF
-  communities.py   社区检测与摘要
+  retrieval.py     路由标记 / fast path / RRF
   summary.py       全局工作摘要 / 项目每日工作记录 / 用户画像
   project_files.py 项目每日工作记录与规则文件（`.agents/memory/<YYYY-MM-DD>.md` / `.agents/rules`）
-  migrate.py       嵌入模型迁移（逐层重建向量）
-  l4.py            技能结构 / 预算规划 / 渲染
-  skills.py        L4 注册表 / 匹配 / 运行记录
-  maturity.py      轨迹 → 成熟度 → 候选
-  governance.py    归档池 / 提升推荐
-  maintenance.py   后台批处理
+  l4.py            技能定义校验与规范化（SkillDefinition / Step）
+  project_skills.py 技能文件的创建 / 发现 / 退役（`.agents/skills`）
+  maintenance.py   后台批处理（只剩衰减）
   errors.py        错误类型
   bridge.py        stdio JSON 协议桥（`python -m memory_system --serve`，DSH 插件的子进程）
   adapters/
     turns.py       宿主端口（NormalizedEvent / TurnContext / ProjectResolver）
     dsh.py         DSH 接口桩（未实现，仅记录绑定点）
-tests/             331 项
+tests/             298 项
 ```
 
 **digest 的遗忘承诺**：digest 是宿主唯一注入提示词的路径，因此它与检索遵守同一条

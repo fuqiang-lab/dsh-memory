@@ -4,8 +4,8 @@
 
 | 部分 | 位置 | 职责 |
 |---|---|---|
-| Python 核心 | `memory_system/` | 存储、衰减、检索、图谱校验、摘要、画像、备份、L4（项目技能与全局技能都是文件）。单文件 SQLite，无必需第三方依赖 |
-| DSH 插件 | `dsh-memory-plugin/` | 把核心接入 DeepSeek Harness：13 个模型工具、系统提示词锚点（含项目记忆与规则）、会话事件、摘要的模型调用、设置页路由 |
+| Python 核心 | `memory_system/` | 存储、衰减、检索、图谱校验、摘要、画像、备份、技能文件读写（项目技能与全局技能都是文件）。单文件 SQLite，无必需第三方依赖 |
+| DSH 插件 | `dsh-memory-plugin/` | 把核心接入 DeepSeek Harness：12 个模型工具、系统提示词锚点（含项目记忆与规则）、会话事件、摘要的模型调用、设置页路由 |
 
 插件本身不实现记忆逻辑，所有读写都通过子进程 + 行分隔 JSON 协议交给 Python 核心。因此 Python 侧可以脱离 DSH 单独使用和测试。
 
@@ -80,9 +80,10 @@ DSH 宿主进程（JS 插件）                   Python 子进程（memory_syst
 ──────────────────────────               ─────────────────────────────
 apply(ctx)：注册 13 个工具 / 锚点 / 事件 / 路由
 系统提示词装配 ──digest.anchor──────────▶ 读摘要元信息 + 用户画像规模
-系统提示词装配 ──project.context───────▶ 读 .agents/memory/<YYYY-MM-DD>.md + .agents/rules/*
+系统提示词装配 ──project.context───────▶ 读 .agents/memory/<YYYY-MM-DD>.md + .agents/memory/LESSONS.md + .agents/rules/*
 memory_add ────memory.remember──────────▶ L2 事件 + L3 事实（同一事务）
                                             └─▶ 重写该日的 <repo>/.agents/memory/<YYYY-MM-DD>.md
+                                            └─▶ 重写 <repo>/.agents/memory/LESSONS.md（postmortem 记录）
 rule_add ──────rule.write────────────────▶ <repo>/.agents/rules/<name>.md
 skill_create ──skill.create─────────────▶ <repo>/.agents/skills/<name>/SKILL.md
                                             或 ~/.agents/skills/<name>/SKILL.md（需用户同意）
@@ -92,10 +93,10 @@ session/disposed ──reviewSessionEnd─────▶ memory.remember(source
 ```
 
 1. **插件加载**：只注册工具、提示词 section（记忆锚点）、会话事件和设置页路由，**不启动子进程**。第一次真正调用工具时才 spawn。
-2. **首次提示词装配**：异步请求 `digest.anchor` 与当前项目的 `project.context`，按 `cwd` 缓存 15 秒。首次没有缓存，模型看到的是占位文本。锚点含摘要规模、时间、画像规模，以及**项目上下文**：`.agents/memory/` 下按 UTC 日期分文件的近日工作记录（最新一天优先拼接，合计不超过 1200 字）与 `.agents/rules/*.md` 的全部规则（不超过 2400 字 / 12 条）；日文件还没生成、或 checkout 只读时回退到旧的单文件 `.agents/memory/MEMORY.md`，再没有就回退到该项目最新的 L2 工作条目（最多 8 条）。没有记忆也没有规则的项目不出现这一节。提示词里只是摘录——完整历史从 `.agents/memory/` 的日文件读，完整规则从 `.agents/rules/` 读。技能的使用与创建方式由工具定义和 DSH 自带的技能目录提供，提示词不再另列索引。
-3. **首次工具调用**：`memory_recall` / `memory_add` / `memory_search` / `skill_*` 会先解析项目。项目 id 优先来自 git remote（向上找 `.git/config`），否则由路径推导；随后注册项目并把该项目的派生工作记录写成 `.agents/memory/<YYYY-MM-DD>.md`（一天一份，目录按需创建，原子替换；带 `<!-- dsh-memory:project-summary -->` 标记的旧单文件 `MEMORY.md` 与旧根 `DSH_MEMORY.md` 会被删除）。
+2. **首次提示词装配**：异步请求 `digest.anchor` 与当前项目的 `project.context`，按 `cwd` 缓存 15 秒。首次没有缓存，模型看到的是占位文本。锚点含摘要规模、时间、画像规模，以及**项目上下文**：`.agents/rules/*.md` 的全部规则（不超过 2400 字 / 12 条）、`.agents/memory/LESSONS.md` 的经验教训（不分日期，不超过 1600 字）、以及 `.agents/memory/` 下按 UTC 日期分文件的近日工作摘要（最新一天优先拼接，合计不超过 1200 字）；日文件还没生成、或 checkout 只读时回退到旧的单文件 `.agents/memory/MEMORY.md`，再没有就回退到该项目最新的 L2 工作条目（最多 8 条）。没有记忆也没有规则的项目不出现这一节。提示词里只是摘录——完整历史从 `.agents/memory/` 的日文件读，完整规则从 `.agents/rules/` 读。技能的使用与创建方式由工具定义和 DSH 自带的技能目录提供，提示词不再另列索引。
+3. **首次工具调用**：`memory_recall` / `memory_add` / `memory_search` / `skill_*` 会先解析项目。项目 id 优先来自 git remote（向上找 `.git/config`），否则由路径推导；随后注册项目并把该项目的派生记录写成 `.agents/memory/<YYYY-MM-DD>.md`（一天一份）与 `.agents/memory/LESSONS.md`（一份，不分日期），目录按需创建，原子替换；带 `<!-- dsh-memory:project-summary -->` 标记的旧单文件 `MEMORY.md` 与旧根 `DSH_MEMORY.md` 会被删除。
 4. **读写**：模型通过 `memory_add` 主动写入记忆；通过 `rule_add` 把用户对项目的约定、规则写成 `.agents/rules/<name>.md`；通过 `memory_recall` / `memory_search` / `memory_digest_read` / `memory_profile_read` 读取。**当前版本不会自动抄录对话。**
-5. **技能**：模型通过 `skill_create` 把**验证过、可复用**的做法写成技能文件——默认是**本项目仓库里的文件**（`.agents/skills/<name>/SKILL.md`），用户明确同意后也可写全局的 `~/.agents/skills/<name>/SKILL.md`。DSH 自己的技能目录会列出它们、用 `skill` 工具加载；`skill_list` / `skill_get` 查看，`skill_run` 记录执行结果，`skill_retire` 把目录移进 `.retired/`。见下文「L4 程序性技能」。
+5. **技能**：模型通过 `skill_create` 把**验证过、可复用**的做法写成技能文件——默认是**本项目仓库里的文件**（`.agents/skills/<name>/SKILL.md`），用户明确同意后也可写全局的 `~/.agents/skills/<name>/SKILL.md`。DSH 自己的技能目录会列出它们、用 `skill` 工具加载；`skill_list` / `skill_get` 查看，`skill_retire` 把目录移进 `.retired/`。见下文「程序性技能」。
 6. **心跳（默认关闭）**：自上次写入起每经过 `heartbeatSteps` 个**模型步**（`step/start`，一个模型步 = 一次模型调用）在提示词尾部出现一次记忆提醒，随后重新计数；`0` 关闭。提醒文本在系统提示词里，所以它每出现/消失一次都会让前缀缓存失效，默认关。
 7. **回合结束**：`turn/end` 后等待 `autoSummaryDelayMs`（默认 15 秒）。同一会话再次结束会取消并重排定时器；全局摘要同时只允许一个生成任务。
 8. **会话销毁**：若本会话有真实对话且有可用模型路由，再调用一次模型检查遗漏，最多补写 10 条，来源标记为 `dsh-session-end`；失败只记 warning，不阻塞销毁。
@@ -105,24 +106,37 @@ session/disposed ──reviewSessionEnd─────▶ memory.remember(source
 | 时机 | 触发者 | 动作 | 写库 |
 |---|---|---|---|
 | 插件加载 | DSH | 注册工具 / 锚点 / 事件 / 路由 | 否 |
-| 首次提示词装配 | 系统提示词 | 异步刷新锚点与项目上下文（`.agents/memory/` 日文件摘录 + `.agents/rules/*.md`），首屏显示「正在读取记忆摘要…」 | 否 |
-| 首次工具调用 | 模型 | 注册项目 + 写 `.agents/memory/<YYYY-MM-DD>.md` 日文件（并清理带标记的旧 `MEMORY.md` / `DSH_MEMORY.md`） | 是 |
+| 首次提示词装配 | 系统提示词 | 异步刷新锚点与项目上下文（`.agents/rules/*.md` + `.agents/memory/LESSONS.md` + `.agents/memory/` 日文件摘录），首屏显示「正在读取记忆摘要…」 | 否 |
+| 首次工具调用 | 模型 | 注册项目 + 写 `.agents/memory/<YYYY-MM-DD>.md` 日文件与 `LESSONS.md`（并清理带标记的旧 `MEMORY.md` / `DSH_MEMORY.md`） | 是 |
 | 用户给出项目约定 | 模型 | `rule_add` → 写 `<repo>/.agents/rules/<name>.md`（不写库、不进摘要） | 否（只写文件） |
 | 模型判断值得记 | 模型 | `memory_add` → L2 + L3 原子写 | 是 |
 | 模型判断做法可复用 | 模型 | `skill_create` → 写 `<repo>/.agents/skills/...`；用户同意后也可写 `~/.agents/skills/...` | 是（L2 审计记录） |
-| 技能被真正用过 | 模型 | `skill_run` → `<memoryHome>/l4_runs/<项目>/<name>.jsonl` 执行记录与成功率（全局技能记在 `_global`） | 否（写台账） |
 | 检索 | 模型 | `memory_recall` → 融合排序并强化命中项 | 是（`access_count`） |
 | 审阅 | 模型 / 设置页 | `memory_search` / `memory.list` / `skill_list` | 否 |
 | 用户要求遗忘 | 模型 / 设置页 | 软归档 + `forgotten_at`；技能退役是把目录移进 `.retired/` | 部分（技能只动文件） |
 | 每 N 个 `step/start` | 插件 | 提示词追加记忆提醒 | 否 |
 | `turn/end` | 插件 | 15 秒防抖后生成全局摘要 | 是（`memory_digests`） |
-| 每 `maintenanceIntervalMs` | 插件 | `maintenance.run`：跑对到期的衰减 / 合并 / 社区 / 归档扫描 / 晋升 | 是（`state`、`l3_communities` 等） |
+| 每 `maintenanceIntervalMs` | 插件 | `maintenance.run`：跑对到期的衰减（唯一的维护任务） | 是（`state`） |
 | `session/disposed` | 插件 | 一次模型补写检查 | 是（0–N 条） |
 | 设置页操作 | 用户 | 改配置 / 画像 / 条目 / 摘要 / 备份 | 是 |
 
-## 模型可用的 13 个工具
+## 项目文件：`.agents/memory/` 与 `.agents/rules/`
 
-13 个工具 = 7 个 `memory_*` 记忆工具 + 1 个 `rule_add` 规则工具 + 5 个 `skill_*` 技能工具。
+项目不是只有记忆库里的条目，它在自己的 checkout 里带三类文件，职责严格分开：
+
+| 文件 | 回答的问题 | 组织方式 | 来源 |
+|---|---|---|---|
+| `.agents/memory/<YYYY-MM-DD>.md` | 那天**做了哪些工作** | 一天一份，取记录的 UTC 日期 | 从 L2 工作记录派生 |
+| `.agents/memory/LESSONS.md` | 踩过哪些坑、**下次怎么做** | 一份，不分日期；内部按「学到的日期」分组便于看新旧 | 从 `postmortem` 记录派生 |
+| `.agents/rules/<name>.md` | **必须／禁止**怎么做 | 一条规则一份，进版本库 | 用户授权，模型经 `rule_add` 写入 |
+
+三者的区别不是排版偏好，而是生命周期不同：日摘要会随当天过去而退出提示词预算（最新一天优先、合计 1200 字），而经验教训一旦发生就一直有用——把教训塞进日文件，等于让它随着那一天淡出；规则则是**要求**，不是「做过的事」，也不进记忆库与摘要。
+
+**教训怎么产生。** 调用 `memory_add` 时用 `event_type="postmortem"`（唯一表示「值得长期保留的教训」的类型）。它会同时出现在两处，但角色不同：那天的工作摘要记「踩到了这个坑」，`LESSONS.md` 记「所以下次要这样」。`incident` 只记发生了什么、`fix` 记做了什么，都不进教训文件——把事件或修复改写成建议，等于替项目表态。教训也是派生文件：遗忘那条记录后重写，对应行会从文件里消失（全部遗忘时文件被删除），不会留下项目已经撤回的建议。
+
+**手写文件不会被覆盖。** `LESSONS.md` 只有在首行带 `<!-- dsh-memory:project-summary -->` 标记时才由写入者接管；手写的一份既不读回、也不覆盖、也不删除。日文件同理：文件名必须是 `YYYY-MM-DD.md` 且带标记，手写笔记不会被当成记录读回或清掉。
+
+12 个工具 = 7 个 `memory_*` 记忆工具 + 1 个 `rule_add` 规则工具 + 4 个 `skill_*` 技能工具。
 
 | 工具 | 作用 |
 |---|---|
@@ -137,7 +151,6 @@ session/disposed ──reviewSessionEnd─────▶ memory.remember(source
 | `skill_create` | 把一个验证过的做法写成技能文件：默认本项目 `.agents/skills/<name>/SKILL.md`；`scope=global` 写 `~/.agents/skills/<name>/SKILL.md`——全局必须先用 `ask_user_question`（问题 id `dsh-memory:skill-scope`）取得用户答复，宿主读到答复才放行 |
 | `skill_list` | 列出本项目可见的技能（磁盘上的项目技能 + `~/.agents/skills` 里的全局技能） |
 | `skill_get` | 读取一个技能的完整定义（项目技能与全局技能都直接返回 `SKILL.md` 正文） |
-| `skill_run` | 记录一次技能执行结果（写入 `<memoryHome>/l4_runs` 台账与成功率） |
 | `skill_retire` | 退役一个技能（把目录移进同级 `.retired/`，可恢复；全局技能需要用户同意） |
 
 没有“写画像”的工具：画像只能由用户在设置页编辑。
@@ -156,12 +169,12 @@ score = similarity × (0.2 + 0.8 × R)
 
 **L3 语义图谱。** 每条事实在**写入时**校验：关系白名单（`causes` / `contradicts` / `depends_on` / `is_a` / `located_in` / `owns` / `part_of` / `related_to` / `uses` / `works_at`）、置信度下限、端点非空、证据中的 episode 必须存在、类型 domain/range、重复只强化、无环关系检测、基数冲突按策略处理。事实带两条时间轴（世界何时如此 vs 我们何时得知），并指回作为证据的 L2 条目。
 
-**L4 程序性技能。** 项目技能和全局技能都是文件，区别只在目录：
+**程序性技能。** 项目技能和全局技能都是文件，区别只在目录：
 
 - **项目技能 = 仓库里的文件**：`<项目根>/.agents/skills/<name>/SKILL.md`。这是 DSH 自己的技能目录（`project-agents`，rank 200；`.dsh/skills` 是 rank 100），所以**模型用原生 `skill` 工具加载它，人和别的工具读同一个文件**，技能随仓库进版本库。
 - **全局技能 = 用户级文件**：`~/.agents/skills/<name>/SKILL.md`（可用 `DSH_MEMORY_GLOBAL_SKILLS` 覆盖，测试用）。所有项目共享，DSH 的原生技能目录同样会扫描它。创建全局技能是**用户决策**：模型必须先调用 `ask_user_question`（问题 id `dsh-memory:skill-scope`、选项 id `global`），宿主从会话的 `tool/result` 里读到这次真实答复才置 `host_approved` 放行；这个授权一次性、10 分钟内有效，模型无法自我声明。`org` / `sys` 两个数据库作用域已移除。
 
-无论项目还是全局，成功创建后都会在记忆库留**一条 L2 记录**（`content_key=skill:<scope>:<name>`），回答“什么时候、从哪个项目存了这个技能”；技能定义本身只存在于 `SKILL.md`，库里不再有 `l4_skills` 行。会话里能做的是创建（`skill_create`）、查看（`skill_list` / `skill_get`）、记录执行（`skill_run`）、退役（`skill_retire`）。
+无论项目还是全局，成功创建后都会在记忆库留**一条 L2 记录**（`content_key=skill:<scope>:<name>`），回答“什么时候、从哪个项目存了这个技能”；技能定义本身只存在于 `SKILL.md`，库里不再有 `l4_skills` 行。会话里能做的是创建（`skill_create`）、查看（`skill_list` / `skill_get`）、退役（`skill_retire`）。**执行结果不入库、不写台账**：技能是否好用由下一次执行本身证明，`skill_run` 与 `l4_runs` 台账已移除（台账没有读取方，留着只是死数据）。创建技能前用 `skill_list` 查重即可。
 
 技能不再由插件注入提示词索引：项目技能与全局技能都由 DSH 的技能目录列进 `available_skills`（一行一个，只有触发词与作用），执行前用原生 `skill` 工具或 `skill_get` 取完整定义。提示词里重复列一遍既费 token，也会让同一个技能看起来像两个。
 
@@ -187,7 +200,7 @@ score = similarity × (0.2 + 0.8 × R)
 
 全局技能多一道同意护栏：模型创建或退役公共技能时，宿主必须先从 `ask_user_question` 拿到用户答复，才会给桥接传 `host_approved=true`；桥接只认这个标记，它代表**宿主已取得用户同意**，不代表模型自己声称同意。直接调桥接的 CLI/脚本可以自己置位（人跑命令本身就是同意的主体）。
 
-写入是原子的（`SKILL.md.tmp` → `os.replace`），失败不留半成品目录。执行记录**不进仓库**：追加到 `<memoryHome>/l4_runs/<项目>/<name>.jsonl`，否则 `git status` 会被日志污染。
+写入是原子的（`SKILL.md.tmp` → `os.replace`），失败不留半成品目录。技能目录里除了 `SKILL.md` 不再追加任何运行日志文件。
 
 技能**定义**不进入 L2/L3/摘要：它们不在 `memory_search` / `memory_recall` / 全局摘要里，只在 DSH 的技能目录、`skill_list` 和文件本身。创建动作会留一条 L2 审计记录（何时、从哪个项目、存到哪个文件），但它不参与检索排序或摘要生成。
 
@@ -206,12 +219,13 @@ score = similarity × (0.2 + 0.8 × R)
 
 `memory_recall` 是启发式路由，不调用模型：
 
-1. 路由为 `point` / `relational` / `global` / `temporal`；后两者走 deep，fast 命中不足 3 条也补 deep。
+1. 路由为 `point` / `relational` / `global` / `temporal`，只用于记录判定理由（`RoutePlan.reasons`），不改变执行路径。
 2. L2 必跑：向量 kNN + FTS5 词法命中，按 `similarity × (0.2 + 0.8 × retention)` 重排。
-3. L3 fast：实体种子 → 有界多跳扩展 → 路径打分。
-4. L3 deep：Personalized PageRank、社区摘要、确定性重写。
-5. RRF 融合：fast 权重 1.0，deep 0.8。
-6. 默认 2000 token 预算，优先裁 L2。
+3. L3 只做 fast path：实体种子 → 有界多跳扩展 → 路径打分。
+4. RRF 融合 L2 与 L3。
+5. 默认 2000 token 预算，优先裁 L2。
+
+> **deep path 已移除。** 它（PPR / 社区摘要 / 确定性重写）曾经只在 `mode="deep"` 时可达，而唯一的工具入口 `memory_recall` 从不传 mode，所以 PPR 产出的事实总是被丢弃；线上图谱也很稀疏（645 实体、331 边、平均度 1.03），多跳扩展本就没有去处。社区表 `l3_communities` 一并为空，一并删除。
 
 `memory_search` 走列表接口：按 `created_at DESC`，默认排除 archived；`retention` 实时计算，但筛选用缓存的 `state`，所以可能出现“列表显示 active、实际已衰减到检索不到”的条目。这是两套视图，不是 bug。
 
@@ -221,7 +235,8 @@ score = similarity × (0.2 + 0.8 × R)
 ~/.dsh/memory/            # 可由 memoryHome / DSH_MEMORY_HOME / DSH_HOME 覆盖
 ├── memory.db             # 唯一主库（WAL，运行时伴生 -wal / -shm）
 └── exports/              # 超大备份落盘
-<repo>/.agents/memory/<YYYY-MM-DD>.md  # 每个项目按 UTC 日派生的工作记录，一天一份（派生视图，可忽略或跟踪）
+<repo>/.agents/memory/<YYYY-MM-DD>.md  # 每个项目「当日做过什么」的摘要，一天一份（派生视图，可忽略或跟踪）
+<repo>/.agents/memory/LESSONS.md       # 每个项目「经验教训」，一份、不分日期（派生视图，可忽略或跟踪）
 <repo>/.agents/rules/<name>.md    # 每个项目的规则，一条一份（进版本库）
 ```
 
@@ -229,8 +244,8 @@ score = similarity × (0.2 + 0.8 × R)
 
 - 基础：`meta`、`projects`、`events`、`anchors`
 - L2：`l2_episodes`、`l2_fts`（FTS5）、`vec_l2`（sqlite-vec `vec0`）
-- L3：`l3_entities`、`l3_edges`、`l3_changes`、`l3_change_sources`、`l3_communities`、`l3_entities_fts`、`vec_l3_entity`
-- L4：`l4_skills`（仅程序化 API 与旧库迁移使用，模型生成路径不再写入）、`l4_runs`、`l4_trajectories`、`l4_candidates`、`l4_archive`、`l4_promotions` 及对应向量表（**模型生成的技能不在其中**：项目技能是 `<repo>/.agents/skills` 下的文件，全局技能是 `~/.agents/skills` 下的文件，执行记录在 `<memoryHome>/l4_runs`）
+- L3：`l3_entities`、`l3_edges`、`l3_changes`、`l3_change_sources`、`l3_entities_fts`、`vec_l3_entity`
+- 技能不在库里：项目技能是 `<repo>/.agents/skills` 下的文件，全局技能是 `~/.agents/skills` 下的文件。旧库里的 `l4_*` 七张表与 `l3_communities` 在打开时被删除（`_drop_retired_tables`），不会留下死表
 - 摘要：`memory_digests`
 
 `meta` 保存 `schema_version`、`embedding_dim`、`embedding_fingerprint`、摘要长度、用户画像、维护时间戳等。实测默认指纹为 `hash:256:True`。没有 `sqlite-vec` 时自动退化为普通表精确扫描，功能完整、只是更慢。
@@ -285,7 +300,7 @@ python -m memory_system --list              # 查看支持的命令
 
 ### 项目记忆与规则相关的命令
 
-- `project.context`：读取当前项目的记忆摘录与规则。请求 `{"cwd": "...", "memory_chars"?: 1200, "max_rules"?: 12, "rule_chars"?: 2400, "recent_limit"?: 8}`；返回 `{"project_id", "root_path", "memory": {"dir", "path", "exists", "files", "days", "chars", "updated", "excerpt", "truncated", "legacy"}, "rules_dir", "rules": [{"name", "title", "description", "path", "chars", "content"}], "rules_truncated", "recent": [{"summary"}]}`。`dir` 是 `.agents/memory/` 目录，`path` 是最新一天的日文件（没有日文件时为旧单文件 `MEMORY.md`），`files` / `days` 是读到的日文件路径与日期（新的在前），`chars` 是所有日文件的字数之和，`legacy` 表示这次读的是旧的单文件布局。没有可读记录时（`memory.exists=false`）`recent` 给出该项目最新的 L2 工作条目作兜底；第一次访问一个 checkout 时会先把日文件写出来。
+- `project.context`：读取当前项目的记忆摘录、经验教训与规则。请求 `{"cwd": "...", "memory_chars"?: 1200, "lessons_chars"?: 1600, "max_rules"?: 12, "rule_chars"?: 2400, "recent_limit"?: 8}`；返回 `{"project_id", "root_path", "memory": {"dir", "path", "exists", "files", "days", "chars", "updated", "excerpt", "truncated", "legacy"}, "lessons": {"path", "exists", "chars", "count", "updated", "excerpt", "truncated"}, "rules_dir", "rules": [{"name", "title", "description", "path", "chars", "content"}], "rules_truncated", "recent": [{"summary"}]}`。`dir` 是 `.agents/memory/` 目录，`path` 是最新一天的日文件（没有日文件时为旧单文件 `MEMORY.md`），`files` / `days` 是读到的日文件路径与日期（新的在前），`chars` 是所有日文件的字数之和，`legacy` 表示这次读的是旧的单文件布局。`lessons` 是**独立的一份读**，不从属于 `memory`：日摘要与教训回答不同的问题，共用一个预算会让忙碌的一天把教训挤出提示词；`count` 是抽到的教训条数（不含分组标题），`lessons_chars` 默认 1600。没有可读记录时（`memory.exists=false`）`recent` 给出该项目最新的 L2 工作条目作兜底；第一次访问一个 checkout 时会先把日文件写出来。`lessons.exists=false` 既可能是「没有教训」，也可能是「这份是手写的」——写入者只接管带标记的文件。
 - `rule.write`：把一条规则写成 `<projectRoot>/.agents/rules/<name>.md`。请求 `{"cwd": "...", "name": "kebab-case", "title": "...", "description": "...", "content": "..."}`，返回 `{"path", "name", "project_id", "root_path"}`。两种 `conflict`：同名文件已存在（不覆盖）；或正文的大部分子句（≥70%）已经出现在项目根的 `AGENTS.md` 里——该文件本来就注入每个会话，再建规则等于重复加载。后一种情况只读取 `AGENTS.md` 用于比对，**绝不改写它**。
 
 `status` 的返回里，`project_memory` 是当前项目记忆**目录** `.agents/memory/` 的路径，`project_rules` 是规则目录的路径；旧的 `project_summary` 键仍保留，现在指向最新一天的日文件（还没有日文件时指向旧单文件 `MEMORY.md`，两者都没有则为 `null`）。
@@ -311,21 +326,24 @@ Web profile 下注册 `/dsh-memory/*` 路由：
 
 这些是当前代码的实际行为，不是设计目标：
 
-1. **没有“会话开始”钩子，但首次装配会注入项目上下文。** 插件没有 `session/created` / `session/start` 处理器；它在第一次系统提示词装配时读 `.agents/memory/` 下按日的工作记录摘录与 `.agents/rules/*.md` 并注入锚点，之后按 `cwd` 缓存 15 秒。它不会抄录对话，也不会主动读取或注入其他文件。
+1. **没有“会话开始”钩子，但首次装配会注入项目上下文。** 插件没有 `session/created` / `session/start` 处理器；它在第一次系统提示词装配时读 `.agents/rules/*.md`、`.agents/memory/LESSONS.md` 与 `.agents/memory/` 下按日的工作摘要摘录并注入锚点，之后按 `cwd` 缓存 15 秒。它不会抄录对话，也不会主动读取或注入其他文件。
 2. **不自动采集对话。** 唯一由模型触发的**记忆**写入是 `memory_add`（`rule_add` 写的是 `.agents/rules/` 里的规则文件，不进记忆库）；会话结束检查是额外补写。桥接层仍有 `memory.capture`（幂等、有测试），但插件不调用它——它留给需要自动采集的宿主，不是死代码。
-3. **锚点有 15 秒缓存，但写入会主动失效。** 摘要生成、画像保存、摘要删除都会立刻重读锚点，下一次装配就能看到新值；普通会话仍按 15 秒 TTL 刷新。冷启动（进程刚起或插件刚重载）的首个装配显示「正在读取记忆摘要…」，读完即替换，不再声称「还没有摘要」。
-4. **心跳按模型步计数，且只在默认关闭时无成本。** 监听 `step/start`（一次模型调用）：一个跑 30 次工具调用的长回合算 30 步。开启后每满一个窗口才出现一次并重新计数；关掉（`0`）则不进入提示词。
-5. **后台维护由插件定时问、Python 侧自限。** 每 `maintenanceIntervalMs`（默认 10 分钟）调用一次 `maintenance.run`；`decay` / `consolidate` / `communities` / `archive_scan` / `promotions` 各自按 `MaintenanceConfig` 的间隔决定是否真的执行，所以早到的 tick 只是一次空转。关掉 tick 后 `state` 列会重新开始滞后——召回实时计算 R 仍然正确。技能都是文件，没有 Hot/Warm/Cold 分层。
-6. **L4 的项目技能与全局技能都在文件里。** 项目技能写 `<repo>/.agents/skills`，全局技能写 `~/.agents/skills`；创建/退役全局技能需要用户明确同意。跨项目备份归档（`SkillArchive`）与轨迹归纳（`maturity`）仍需调用 Python API，插件没有暴露。`promotions` 的两个扫描器读的是库里的 project 行，因此模型写入文件后通常为空——`maintenance` 的 `promotions` 结果会带一句 `note` 说明这一点。
-7. **`status.home` 返回数据库文件路径**，不是目录。
-8. **几层“只有库 API、没有宿主接线”的能力。** `anchors`（L0 锚点）没有生产者，`l3_communities`、`l4_candidates`、`l4_promotions`、`l4_archive` 只在 `run_maintenance` 里写入——它们的读取路径在宿主侧（社区摘要、候选技能、晋升建议），目前恒为空。需要先有轨迹采集（`capture_trajectory`）或晋升决策入口，这些表才有内容。
+3. **经验教训靠 `event_type` 区分，不靠内容识别。** `LESSONS.md` 只收集 `postmortem` 记录；模型把一条心得写成 `note` 或 `fix`，它就不会进教训文件（`note` 甚至不进工作摘要）。这是有意的取舍：从自由文本里猜「这句是不是教训」会把意见当成结论写进项目文件。
+4. **锚点有 15 秒缓存，但写入会主动失效。** 摘要生成、画像保存、摘要删除都会立刻重读锚点，下一次装配就能看到新值；普通会话仍按 15 秒 TTL 刷新。冷启动（进程刚起或插件刚重载）的首个装配显示「正在读取记忆摘要…」，读完即替换，不再声称「还没有摘要」。
+5. **心跳按模型步计数，且只在默认关闭时无成本。** 监听 `step/start`（一次模型调用）：一个跑 30 次工具调用的长回合算 30 步。开启后每满一个窗口才出现一次并重新计数；关掉（`0`）则不进入提示词。
+6. **后台维护由插件定时问、Python 侧自限。** 每 `maintenanceIntervalMs`（默认 10 分钟）调用一次 `maintenance.run`；现在只剩 `decay` 一个任务，按 `MaintenanceConfig.decay_interval_s` 决定是否真的执行，所以早到的 tick 只是一次空转。关掉 tick 后 `state` 列会重新开始滞后——召回实时计算 R 仍然正确。技能都是文件，没有 Hot/Warm/Cold 分层。
+7. **项目技能与全局技能都在文件里。** 项目技能写 `<repo>/.agents/skills`，全局技能写 `~/.agents/skills`；创建/退役全局技能需要用户明确同意。没有技能登记表、没有轨迹归纳、没有晋升流程（`SkillRegistry` / `governance` / `maturity` / `SkillArchive` 都已移除）：技能的唯一定义是 `SKILL.md`，唯一的目录是 DSH 自己的技能目录。
+8. **`status.home` 返回数据库文件路径**，不是目录。
+9. **`anchors`（L0 锚点）没有生产者。** 表与 API 都在，但插件不产生锚点，因此 `memory.remember` 的 `anchor_id` 永远是空的。
+10. **`.agents/memory/` 的教训文件没有按日期分，也没有上限以外的归档。** 最多保留最新 200 条 `postmortem`；更早的教训仍可从记忆库检索到，但不再进 `LESSONS.md`。日摘要的 300 条/天上限同理。
 
 更完整的逐行分析与实测记录见 [`docs/MEMORY_WORKFLOW.md`](docs/MEMORY_WORKFLOW.md)。
 
 ## 测试
 
 ```bash
-pytest            # 312 项
+pytest                          # 298 项
+node dsh-memory-plugin/selfcheck.js   # 插件侧提示词装配与工具接线
 ```
 
 ## 文档

@@ -6,9 +6,10 @@ Public surface, by layer:
 * L2 :class:`EpisodicMemory` — episodic recall with Ebbinghaus decay.
 * L3 :class:`SemanticMemory` — knowledge graph with write-time consistency,
   dual temporality, and evidence-based belief retraction; :class:`Retriever`
-  adds fast/deep recall.
-* L4 :class:`SkillRegistry` — scoped, maturity-gated procedural memory under an
-  attention budget, with a backup archive and user-decided promotion.
+  adds fact lookup over it.
+* L4 :class:`SkillDefinition` — the declarative skill model. Skills themselves
+  are files (``.agents/skills``), not rows: see
+  :mod:`memory_system.project_skills`.
 
 L0 (:class:`AnchorRegistry`) is a fixed interface only: pointers, never text.
 """
@@ -46,10 +47,8 @@ from .errors import (
 )
 from .l2 import Episode, EpisodeHit, EpisodicMemory, Retention
 from .l3 import Edge, Entity, FactInput, SemanticMemory
-from .l4 import Disclosure, ScopeView, Skill, SkillDefinition, Step
-from .maturity import MaturityEvidence, Trajectory, TrajectoryStep
+from .l4 import SkillDefinition, Step
 from .retrieval import RoutePlan, SearchOptions, SearchResult, route_query
-from .skills import CapacityError, SkillContext, SkillMatch, SkillRegistry
 from .summary import (
     LENGTH_PRESETS,
     PROMPT_VERSION,
@@ -96,19 +95,9 @@ __all__ = [
     "SearchResult",
     "RoutePlan",
     "route_query",
-    # L4
-    "SkillRegistry",
-    "Skill",
+    # L4 (definition model only; skill bundles are files)
     "SkillDefinition",
     "Step",
-    "SkillMatch",
-    "SkillContext",
-    "Disclosure",
-    "ScopeView",
-    "CapacityError",
-    "Trajectory",
-    "TrajectoryStep",
-    "MaturityEvidence",
     # digest / profile notepad (host prompt surface)
     "DigestService",
     "DigestRequest",

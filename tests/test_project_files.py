@@ -1,15 +1,18 @@
-"""The checkout's own files: daily work records and ``.agents/rules``.
+"""The checkout's own files: daily work summaries, lessons and ``.agents/rules``.
 
-The work records are derived (rewritten from L2, never read back as truth), one
-Markdown file per UTC day under ``.agents/memory/<YYYY-MM-DD>.md``; the rules
-are authored content (one Markdown per rule, the file is the source of truth).
-These tests pin the contracts the prompt path depends on:
+The work summaries are derived (rewritten from L2, never read back as truth), one
+Markdown file per UTC day under ``.agents/memory/<YYYY-MM-DD>.md``; the lessons
+are a second derived file at ``.agents/memory/LESSONS.md`` that is *not* split by
+day; the rules are authored content (one Markdown per rule, the file is the
+source of truth). These tests pin the contracts the prompt path depends on:
 
 * the excerpt cleaning, day ordering and character cap the host renders into a
   system prompt, where the marker/title/blockquote are chrome and a missing
   directory is not an error;
-* the atomic, unchanged-skipping day-file writer and the deletion rules that
-  make forgetting a record or migrating an older layout lossless;
+* the split between "work done on a day" and "lessons learned, once": a day file
+  never carries a lesson and the lessons file is never read as a day record;
+* the atomic, unchanged-skipping writers and the deletion rules that make
+  forgetting a record or migrating an older layout lossless;
 * the atomic, never-overwriting rule writer.
 """
 
@@ -24,21 +27,26 @@ from memory_system.errors import ConflictError, ValidationError
 from memory_system.project_files import (
     LEGACY_PROJECT_MEMORY_FILE,
     LEGACY_PROJECT_SUMMARY_FILE,
+    LESSONS_FILE,
     PROJECT_MEMORY_DIR_RELATIVE,
     PROJECT_SUMMARY_MARKER,
     agents_duplicate,
     create_rule,
     day_memory_path,
     legacy_memory_path,
+    lessons_path,
     list_memory_files,
     memory_dir,
+    read_lessons,
     read_project_memory,
     read_rules,
+    render_lessons,
     render_memory_day,
     render_rule,
     rules_dir,
     single_file_memory_path,
     validate_rule_name,
+    write_lessons_file,
     write_memory_files,
 )
 from memory_system.summary import write_project_summaries
@@ -294,8 +302,10 @@ def test_render_memory_day_has_the_expected_shape(tmp_path: Path):
     )
 
     assert text.startswith(PROJECT_SUMMARY_MARKER + "\n")
-    assert "# 项目摘要：Project A · 2026-11-07" in text
+    assert "# 项目工作摘要：Project A · 2026-11-07" in text
     assert "> 项目 ID：`proj-a` · 由 dsh-memory 自动维护 · 更新于 2026-11-07 10:00:00" in text
+    # The header names the split the layout makes: work here, lessons there.
+    assert "经验教训在 `.agents/memory/LESSONS.md`" in text
     assert "## 2026-11-07" in text
     assert "- `10:00` （note）记录" in text
     assert text.endswith("\n")
@@ -382,6 +392,164 @@ def test_a_hand_written_legacy_file_survives_the_write(tmp_path: Path):
 
     assert single.read_text(encoding="utf-8") == handwritten_single
     assert root_legacy.read_text(encoding="utf-8") == handwritten_root
+
+
+# ── the undated lessons file ────────────────────────────────────────────
+
+
+def generated_lessons_text(
+    groups: list[tuple[str, list[str]]] | None = None,
+    *,
+    updated: str = "2026-11-22 13:00:00",
+) -> str:
+    """A lessons file in the exact shape ``summary._project_lessons`` produces."""
+    if groups is None:
+        groups = [
+            ("2026-11-22", ["- `13:00` 日文件名取 UTC 日期，本地凌晨的记录会落到前一天"]),
+            ("2026-11-07", ["- `09:10` 摘要预算按整行丢弃，不能切词"]),
+        ]
+    return render_lessons(
+        project_id="proj-a",
+        display_name="Project A",
+        updated=updated,
+        groups=groups,
+    )
+
+
+def write_lessons(root: Path, text: str) -> Path:
+    path = lessons_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_lessons_file_lives_beside_the_day_files(tmp_path: Path):
+    assert LESSONS_FILE == "LESSONS.md"
+    assert lessons_path(tmp_path) == tmp_path / ".agents" / "memory" / "LESSONS.md"
+    # Same directory, but a name no day file can collide with.
+    assert lessons_path(tmp_path).parent == memory_dir(tmp_path)
+    assert day_memory_path(tmp_path, "2026-11-07") != lessons_path(tmp_path)
+
+
+def test_lessons_file_is_never_read_as_a_day_record(tmp_path: Path):
+    """The day scan matches ``YYYY-MM-DD.md`` only, so lessons stay out of it."""
+    write_lessons(tmp_path, generated_lessons_text())
+
+    assert list_memory_files(tmp_path) == []
+    memory = read_project_memory(tmp_path)
+    assert memory["exists"] is False
+    assert memory["days"] == []
+
+
+def test_read_lessons_keeps_its_group_headings(tmp_path: Path):
+    write_lessons(tmp_path, generated_lessons_text())
+
+    result = read_lessons(tmp_path)
+
+    assert result["exists"] is True
+    assert result["path"] == str(lessons_path(tmp_path))
+    assert result["count"] == 2
+    assert result["updated"] == "2026-11-22 13:00:00"
+    assert result["chars"] == len(generated_lessons_text())
+    # The day grouping is what lets a reader tell last week's lesson from last
+    # quarter's; the work excerpt drops headings, this one keeps the nested ones.
+    assert "### 2026-11-22" in result["excerpt"]
+    assert "### 2026-11-07" in result["excerpt"]
+    assert result["excerpt"].index("### 2026-11-22") < result["excerpt"].index("### 2026-11-07")
+    assert "日文件名取 UTC 日期" in result["excerpt"]
+    # Chrome for a human opening the file, not prompt content.
+    assert PROJECT_SUMMARY_MARKER not in result["excerpt"]
+    assert "# 经验教训" not in result["excerpt"]
+    assert "项目 ID" not in result["excerpt"]
+    assert result["truncated"] is False
+
+
+def test_read_lessons_is_inert_for_a_missing_or_handwritten_file(tmp_path: Path):
+    assert read_lessons(tmp_path)["exists"] is False
+
+    handwritten = "# 我自己的坑\n\n- 手写的一条，不该被当成生成物\n"
+    write_lessons(tmp_path, handwritten)
+    body = read_lessons(tmp_path)
+    # No marker means not ours: never read back as a generated record (the
+    # writer would otherwise be free to overwrite it).
+    assert body["exists"] is False
+    assert body["excerpt"] == ""
+
+
+def test_lessons_excerpt_is_capped_on_a_lesson_boundary(tmp_path: Path):
+    entries = [f"- `{10 + i:02d}:00` 第 {i} 条教训：先读代码再断言" for i in range(6)]
+    text = generated_lessons_text([("2026-11-22", entries)])
+    write_lessons(tmp_path, text)
+
+    for cap in range(1, len(text) + 1):
+        result = read_lessons(tmp_path, max_chars=cap)
+        excerpt = result["excerpt"]
+        assert len(excerpt) <= cap
+        for line in excerpt.splitlines():
+            if line.startswith("- "):
+                assert line in entries, f"cap {cap} produced a partial lesson: {line!r}"
+        # A heading whose lessons were all cut away would date an empty group.
+        # The single exception is a cap too small for even the first lesson:
+        # then the heading itself is the whole (truncated) excerpt.
+        if excerpt != "### 2026-11-22":
+            assert not excerpt.rstrip().endswith(("### 2026-11-22", "2026-11-22"))
+
+
+def test_write_lessons_file_is_atomic_and_skips_unchanged(tmp_path: Path):
+    text = generated_lessons_text()
+    assert write_lessons_file(tmp_path, text) == [str(lessons_path(tmp_path))]
+    raw = lessons_path(tmp_path).read_bytes()
+    assert b"\r\n" not in raw
+    # The writer trims the caller's trailing whitespace and writes LF, so the
+    # file is exactly the rendered text minus that one newline.
+    assert raw.decode("utf-8") == text.rstrip()
+    assert raw.decode("utf-8").endswith("摘要预算按整行丢弃，不能切词")
+    assert not list(memory_dir(tmp_path).glob("*.tmp"))
+
+    stat = lessons_path(tmp_path).stat()
+    assert write_lessons_file(tmp_path, text) == []
+    assert lessons_path(tmp_path).stat().st_mtime_ns == stat.st_mtime_ns
+
+
+def test_write_lessons_file_never_clobbers_a_handwritten_file(tmp_path: Path):
+    """A lessons file without the marker is a human's file: leave it alone."""
+    handwritten = "# 我自己的坑\n\n- 手写的一条\n"
+    write_lessons(tmp_path, handwritten)
+
+    assert write_lessons_file(tmp_path, generated_lessons_text()) == []
+    assert lessons_path(tmp_path).read_text(encoding="utf-8") == handwritten
+    # ... and an empty derivation does not delete it either.
+    assert write_lessons_file(tmp_path, "") == []
+    assert lessons_path(tmp_path).read_text(encoding="utf-8") == handwritten
+
+
+def test_write_lessons_file_removes_its_own_file_when_no_lesson_remains(tmp_path: Path):
+    write_lessons_file(tmp_path, generated_lessons_text())
+    assert lessons_path(tmp_path).is_file()
+
+    assert write_lessons_file(tmp_path, "") == [str(lessons_path(tmp_path))]
+    assert not lessons_path(tmp_path).exists()
+
+
+def test_an_unrelated_project_id_cannot_delete_the_lessons_file(tmp_path: Path):
+    """Two project ids share one checkout; the silent one must not win.
+
+    A commit reconciles *every* registered project. A path-derived id and a
+    git-remote-derived id both resolve to the same root, so the id that never
+    recorded a ``postmortem`` used to walk in with an empty derivation and
+    delete the lessons file the other id had just written.
+    """
+    write_lessons_file(tmp_path, generated_lessons_text())
+    before = lessons_path(tmp_path).read_text(encoding="utf-8")
+
+    # `known_lessons=False` is what the caller passes for a project with no
+    # lesson record at all.
+    assert write_lessons_file(tmp_path, "", known_lessons=False) == []
+    assert lessons_path(tmp_path).read_text(encoding="utf-8") == before
+
+    # The owning project may still withdraw its last lesson.
+    assert write_lessons_file(tmp_path, "", known_lessons=True) == [str(lessons_path(tmp_path))]
+    assert not lessons_path(tmp_path).exists()
 
 
 # ── project rules ───────────────────────────────────────────────────────

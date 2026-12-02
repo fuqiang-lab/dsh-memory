@@ -6,10 +6,14 @@ the store's transaction lock).
 
 Tasks and their cadence (``MaintenanceConfig``):
 
-* ``decay``          — recompute L2 retention states
-* ``consolidate``    — mine trajectories into candidate skills
-* ``archive_scan``   — retire long-unused skills into the backup archive
-* ``promotions``     — book at most N promotion recommendations per day
+* ``decay`` — recompute L2 retention states
+
+That is the whole list now. The trajectory-mining (``consolidate``), community
+(``communities``), skill-retirement (``archive_scan``) and promotion
+(``promotions``) tasks each drove a table nothing read back, so they were
+removed with their tables. What remains is the one task that changes behaviour:
+the cached ``state`` column, which recall recomputes live and only uses to
+filter listings.
 
 ``run_once`` is driven by a host tick (a cron job, a plugin timer, or a manual
 call). The system deliberately does not own a thread: an embedded agent
@@ -23,12 +27,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .config import MaintenanceConfig, MemoryConfig
-from .governance import PromotionService, SkillArchive
 from .l2 import EpisodicMemory
-from .maturity import TrajectoryStore
-from .skills import SkillRegistry
 from .storage import Store, json_dumps, to_iso, utcnow
-from .l3 import SemanticMemory
 
 
 @dataclass(slots=True)
@@ -56,21 +56,11 @@ class Maintenance:
         config: MemoryConfig,
         *,
         episodic: EpisodicMemory,
-        semantic: SemanticMemory,
-        registry: SkillRegistry,
-        trajectories: TrajectoryStore,
-        archive: SkillArchive,
-        promotions: PromotionService,
     ) -> None:
         self.store = store
         self.config = config
         self.cfg: MaintenanceConfig = config.maintenance
         self.episodic = episodic
-        self.semantic = semantic
-        self.registry = registry
-        self.trajectories = trajectories
-        self.archive = archive
-        self.promotions = promotions
 
     # ── schedule ────────────────────────────────────────────────────────
     def _last_run(self, name: str) -> float:
@@ -85,12 +75,7 @@ class Maintenance:
 
     def due(self) -> list[str]:
         now = time.time()
-        schedule = {
-            "decay": self.cfg.decay_interval_s,
-            "consolidate": self.cfg.consolidation_interval_s,
-            "archive_scan": self.cfg.archive_scan_interval_s,
-            "promotions": self.cfg.promotion_scan_interval_s,
-        }
+        schedule = {"decay": self.cfg.decay_interval_s}
         return [name for name, interval in schedule.items() if now - self._last_run(name) >= interval]
 
     # ── entry point ─────────────────────────────────────────────────────
@@ -105,16 +90,13 @@ class Maintenance:
         reports: list[TaskReport] = []
         handlers: dict[str, Callable[..., dict[str, Any]]] = {
             "decay": self._decay,
-            "consolidate": lambda **kw: self._consolidate(project_ids=project_ids),
-            "archive_scan": lambda **kw: self._archive_scan(project_ids=project_ids),
-            "promotions": lambda **kw: self._promotions(),
         }
         # ``force`` has to widen the candidate set, not just the guard below:
         # deriving ``wanted`` from ``due()`` first made a forced run on a fresh
         # database a no-op (nothing was due yet), which is the opposite of what
         # every caller asking for ``force=True`` means.
         if tasks:
-            wanted = list(tasks)
+            wanted = [name for name in tasks if name in handlers]
         elif force:
             wanted = list(handlers)
         else:
@@ -158,72 +140,8 @@ class Maintenance:
     def _decay(self) -> dict[str, Any]:
         return self.episodic.refresh_states(limit=self.config.l2.candidate_limit * 200)
 
-    def _consolidate(self, *, project_ids: list[str] | None) -> dict[str, Any]:
-        projects = project_ids or self._project_ids_with_trajectories()
-        drafted: list[dict[str, Any]] = []
-        for project_id in projects:
-            drafted.extend(self.trajectories.mature(project_id))
-        created = [d for d in drafted if d.get("skill_id")]
-        return {"projects": len(projects), "drafted": len(created), "results": drafted[:20]}
-
-
-    def _archive_scan(self, *, project_ids: list[str] | None) -> dict[str, Any]:
-        """Retire skills that have gone unused past the window (design §6.3)."""
-        from .storage import iso_ago
-
-        cutoff = iso_ago(days=self.registry.cfg.retire_unused_days)
-        rows = self.store.query(
-            "SELECT skill_id FROM l4_skills s WHERE status='active' AND ("
-            "  NOT EXISTS (SELECT 1 FROM l4_runs r WHERE r.skill_id = s.skill_id) "
-            "  OR (SELECT max(r.started_at) FROM l4_runs r WHERE r.skill_id = s.skill_id) < ?"
-            ") AND updated_at < ?",
-            (cutoff, cutoff),
-        )
-        archived = 0
-        for row in rows:
-            skill_id = row["skill_id"]
-            try:
-                skill = self.registry.get(skill_id)
-            except Exception:  # noqa: BLE001
-                continue
-            # Snapshot and retire are one act. Committing the snapshot first
-            # meant a failed retire left the skill live *and* an archive copy
-            # of it, which the next scan snapshotted again. One transaction per
-            # skill keeps the two in step without holding the lock for the
-            # whole batch.
-            with self.store.transaction():
-                self.archive.snapshot(skill, status="active")
-                self.registry.retire(skill_id, reason="unused_past_window")
-            archived += 1
-        return {"archived": archived}
-
-    def _promotions(self) -> dict[str, Any]:
-        proposals = self.promotions.propose()
-        expired = self.promotions.expire_old()
-        return {
-            "proposed": len(proposals),
-            "ids": [p.promotion_id for p in proposals],
-            "expired": expired,
-            # Both scanners read project skills out of the store, and project
-            # skills are bundles in the checkout now — so a zero here is the
-            # expected value, not a sign the scan is broken. Promoting a
-            # project skill is a user decision made by hand.
-            "note": "project skills are file-backed; promotion input is user-driven",
-        }
-
-    def _project_ids_with_trajectories(self) -> list[str]:
-        return [
-            r["project_id"]
-            for r in self.store.query(
-                "SELECT DISTINCT project_id FROM l4_trajectories WHERE derived_skill IS NULL"
-            )
-        ]
-
     def status(self) -> dict[str, Any]:
         return {
             "due": self.due(),
-            "last_run": {
-                name: self._last_run(name)
-                for name in ("decay", "consolidate", "archive_scan", "promotions")
-            },
+            "last_run": {"decay": self._last_run("decay")},
         }

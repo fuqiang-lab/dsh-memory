@@ -224,17 +224,13 @@ def test_change_embedding_reembeds_in_place(live):
 
 def test_reembed_uses_the_write_path_text_sources():
     """After a re-embed, every stored vector must equal the layer's write-path
-    embedding of the row — otherwise recall scores a query against text that
+    embedding of the row - otherwise recall scores a query against text that
     is not the text the row represents (vec table one way, rows another).
 
     The texts here are spelled out literally from the write paths
-    (l2.summary; ``"name type aliases"*`` via _entity_text;
-    ``SkillDefinition.search_text()``; the archive's own search_text column)
-    rather than imported from migrate, so a regression in _SOURCES shows up
-    as a distance the test never encouraged.
+    (``l2.summary``; ``"name type aliases"`` via ``_entity_text``) rather than
+    imported, so a regression shows up as a distance the test never encouraged.
     """
-    from memory_system.l4 import SkillDefinition, Step
-    from memory_system.migrate import reembed
     from memory_system.storage import VEC_TABLES
     from memory_system.vectors import unpack_vector
 
@@ -246,23 +242,11 @@ def test_reembed_uses_the_write_path_text_sources():
         system.l3.resolve_entity(
             project, "vault", entity_type="service", aliases=["hv", "broker-vault"]
         )
-        definition = SkillDefinition(
-            title="rotate vault secrets",
-            description="driven rotation procedure",
-            when_to_use="when leases expire",
-            intent_labels=["secrets"],
-            triggers=["rotation"],
-            steps=[Step(action="lease new root token", tool="vault")],
-            success_criteria="old token revoked",
-        )
-        system.add_skill(project_id=project, definition=definition, name="rotate-vault")
 
         provider = HashEmbedding(dim=system.config.embedding.dim)
-        report = reembed(system.store, provider)
-        assert report.errors == []
-        assert report.reembedded["l3_entity"] == 1
-        assert report.reembedded["l4_skill"] == 1
-        assert report.reembedded["l4_archive"] == 1
+        report = system.change_embedding(provider)
+        assert report["errors"] == []
+        assert report["reembedded"]["l3_entity"] == 1
 
         def stored(kind: str, ordinal: int) -> list[float]:
             blob = system.store.scalar(
@@ -278,17 +262,6 @@ def test_reembed_uses_the_write_path_text_sources():
         en_row = system.store.query_one("SELECT ord, name, type, aliases FROM l3_entities")
         expected = " ".join([en_row["name"], en_row["type"], "hv", "broker-vault"])
         assert stored("l3_entity", en_row["ord"]) == pytest.approx(provider.embed([expected])[0])
-
-        skill_row = system.store.query_one("SELECT ord, definition FROM l4_skills")
-        parsed = SkillDefinition.from_dict(json.loads(skill_row["definition"]))
-        assert stored("l4_skill", skill_row["ord"]) == pytest.approx(
-            provider.embed([parsed.search_text()])[0]
-        )
-
-        archive_row = system.store.query_one("SELECT ord FROM l4_archive")
-        assert stored("l4_archive", archive_row["ord"]) == pytest.approx(
-            provider.embed([parsed.search_text()])[0]
-        )
     finally:
         system.close()
 
@@ -361,8 +334,6 @@ def test_partial_reembed_does_not_claim_the_new_fingerprint(live):
     the claim "every vector now lives in the new space". Claiming it after a
     partial write would keep `needs_reembed()` False forever and leave a
     permanently mixed vector space (DESIGN §6.1)."""
-    from memory_system.migrate import needs_reembed
-
     config = MemoryConfig(db_path=":memory:")
     system = MemorySystem(config)
     try:
@@ -372,18 +343,18 @@ def test_partial_reembed_does_not_claim_the_new_fingerprint(live):
 
         broken = _TripWireEmbedding(url=live, model="m", dim=1024)
         report = system.change_embedding(broken, allow_redimension=True)
-        assert report["errors"] == ["l2: forced outage"]
+        assert report["errors"] == ["l2: ProviderError: forced outage"]
         # The old fingerprint survives: the space on disk is still NOT fully
         # the new one, and the claim must stay re-embeddable.
         assert system.store.get_meta("embedding_fingerprint") == old
-        assert needs_reembed(system.store, broken) is True
+        assert system.needs_reembed() is True
         assert "run again" in report["warning"]
 
         healthy = _TripWireEmbedding(url=live, model="m", dim=1024, failures=0)
         rerun = system.change_embedding(healthy, allow_redimension=True)
         assert rerun["errors"] == []
         assert system.store.get_meta("embedding_fingerprint") == healthy.fingerprint
-        assert needs_reembed(system.store, healthy) is False
+        assert system.needs_reembed() is False
     finally:
         system.close()
 

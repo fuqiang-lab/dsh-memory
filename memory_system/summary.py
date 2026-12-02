@@ -3,9 +3,10 @@
 The digest is a **single global work log across every project**. Its job is to
 tell a later model what has already been done, so it deliberately excludes
 lessons, preferences, speculation and future plans. Each project also gets one
-Markdown work record per day under ``.agents/memory/<YYYY-MM-DD>.md`` (see
+Markdown work summary per day under ``.agents/memory/<YYYY-MM-DD>.md`` and one
+undated lessons file at ``.agents/memory/LESSONS.md`` (see
 :mod:`memory_system.project_files`) so the checkout itself carries a readable
-record of its work.
+record of its work *and* of what it learned the hard way.
 
 **Generation is a pure function of the prompt.** :class:`DigestService` turns a
 selection of memories into a *request* (system + user message, prompt version,
@@ -49,7 +50,12 @@ from typing import Any, Iterable, Sequence
 
 from .errors import ConflictError, NotFoundError, ValidationError
 from .l2 import DEFAULT_EVENT_TYPE, coerce_event_type
-from .project_files import render_memory_day, write_memory_files
+from .project_files import (
+    render_lessons,
+    render_memory_day,
+    write_lessons_file,
+    write_memory_files,
+)
 from .storage import Store, to_iso, utcnow
 from .system import MemorySystem
 from .text import estimate_tokens
@@ -115,6 +121,19 @@ NON_WORK_EVENT_TYPES = ("preference", "user_message", DEFAULT_EVENT_TYPE)
 # every record written without a label render as work. ``note`` is where the
 # write path sends unlabelled-ish input anyway; treat the empty string the same.
 NON_WORK_EVENT_TYPE_KEYS = (*NON_WORK_EVENT_TYPES, "")
+#: Which labelled records become the project's undated lessons file. ``postmortem``
+#: is the one allowlisted type that means "what this cost us and how not to do it
+#: again"; ``incident`` names the event itself, ``fact`` a state of the world, and
+#: ``fix`` the work that followed -- rendering any of those as a lesson would
+#: restate the day's work as advice nobody gave. Lessons are rendered from a
+#: *different* query than the day records, so a postmortem appears in both: the
+#: day file says "we hit this", the lessons file says "and here is what to do
+#: about it", which is the distinction the two files exist to make.
+LESSONS_EVENT_TYPE = "postmortem"
+#: How many lessons the undated file keeps. Unlike a day file it has no date
+#: boundary to grow along, so it needs a ceiling of its own: the newest lessons
+#: win, because the old ones that still matter are the ones somebody repeats.
+LESSONS_MAX_ITEMS = 200
 
 _TABLE = """
 CREATE TABLE IF NOT EXISTS memory_digests (
@@ -955,8 +974,9 @@ def write_project_summaries(
 
     The records are a *derived* view of L2: they never feed back into recall or
     the global digest. One file per UTC day lives at
-    ``<root>/.agents/memory/<YYYY-MM-DD>.md``; the directory is created on
-    demand and each file is replaced atomically. A project without a registered
+    ``<root>/.agents/memory/<YYYY-MM-DD>.md`` and one undated lessons file at
+    ``<root>/.agents/memory/LESSONS.md``; the directory is created on demand and
+    each file is replaced atomically. A project without a registered
     ``root_path`` is skipped, as is a root that no longer exists. Failures are
     contained per project so a read-only checkout cannot break digest
     generation.
@@ -986,10 +1006,86 @@ def write_project_summaries(
         try:
             days, known_days = _project_memory_days(memory, project)
             written.extend(write_memory_files(root, days, known_days=known_days))
+            lessons = _project_lessons(memory, project)
+            written.extend(
+                write_lessons_file(
+                    root,
+                    lessons,
+                    # An empty derivation may only delete the file when this
+                    # project is the one that put a lesson there. Two project
+                    # ids share a checkout (path-derived vs git-remote-derived),
+                    # and without this guard the id that never recorded a
+                    # postmortem deleted the other id's lessons file.
+                    known_lessons=bool(lessons) or _has_lesson_record(memory, project),
+                )
+            )
         except OSError:
             # A read-only or vanished checkout must not fail the digest call.
             continue
     return written
+
+
+def _has_lesson_record(memory: MemorySystem, project: Any) -> bool:
+    """Whether this project ever recorded a ``postmortem`` (forgotten included).
+
+    Kept separate from :func:`_project_lessons` because "no lesson to show" and
+    "this project never had one" are different facts: only the second may leave
+    a file another project id wrote untouched.
+    """
+    row = memory.store.query_one(
+        "SELECT 1 AS found FROM l2_episodes WHERE project_id = ? AND event_type = ? LIMIT 1",
+        (project.project_id, LESSONS_EVENT_TYPE),
+    )
+    return row is not None
+
+
+def _project_lessons(memory: MemorySystem, project: Any) -> str:
+    """Render this project's undated lessons file from its ``postmortem`` records.
+
+    The day files answer "what was done on 2026-11-22"; this answers "what did
+    we learn the hard way, ever". Two consequences shape the query:
+
+    * It ignores the day boundary on purpose. A lesson does not expire with the
+      day it was learned on, and the day excerpt is capped and read newest-first,
+      so filing a lesson under its day is how it silently stops being shown.
+    * It is grouped by the day a lesson was learned on only as a *heading*, so a
+      reader can still tell this week's lesson from last quarter's, while the
+      file itself stays single and undated in its name.
+
+    The newest ``LESSONS_MAX_ITEMS`` survive: the file has no natural end, and a
+    forgotten record is honoured by deleting the line rather than leaving advice
+    the project has withdrawn.
+    """
+    rows = memory.store.query(
+        "SELECT summary, created_at FROM l2_episodes "
+        "WHERE project_id = ? AND superseded_by IS NULL "
+        "AND json_extract(meta, '$.forgotten_at') IS NULL "
+        "AND event_type = ? "
+        "ORDER BY created_at DESC LIMIT ?",
+        (project.project_id, LESSONS_EVENT_TYPE, LESSONS_MAX_ITEMS),
+    )
+    if not rows:
+        return ""
+    groups: list[tuple[str, list[str]]] = []
+    index: dict[str, int] = {}
+    updated = ""
+    for row in rows:
+        created = _normalize_iso(str(row["created_at"]))
+        if not updated:
+            updated = f"{created[:10]} {created[11:19]}"
+        day = created[:10]
+        if day not in index:
+            index[day] = len(groups)
+            groups.append((day, []))
+        groups[index[day]][1].append(
+            f"- `{created[11:16]}` {_one_line(row['summary'], 500)}"
+        )
+    return render_lessons(
+        project_id=project.project_id,
+        display_name=project.display_name or project.project_id,
+        updated=updated,
+        groups=groups,
+    )
 
 
 def _project_memory_days(

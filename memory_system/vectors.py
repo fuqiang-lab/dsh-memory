@@ -20,7 +20,7 @@ import sqlite3
 import struct
 from typing import Iterable, Sequence
 
-from .storage import VEC_TABLES
+from .storage import RETIRED_VEC_TABLES, VEC_TABLES
 
 _KIND_FALLBACK_TABLE = "_fallback_vectors"
 
@@ -85,6 +85,7 @@ class VectorIndex:
             finally:
                 self.conn.enable_load_extension(False)
             self.conn.execute("SELECT vec_version()").fetchone()
+            self._drop_retired_vec_tables()
             for name in VEC_TABLES.values():
                 self.conn.execute(
                     f"CREATE VIRTUAL TABLE IF NOT EXISTS {name} USING vec0(embedding float[{self.dim}])"
@@ -95,6 +96,21 @@ class VectorIndex:
             self._load_error = f"{type(exc).__name__}: {exc}"
             self.backend = "none"
 
+    def _drop_retired_vec_tables(self) -> None:
+        """Drop ``vec0`` tables this build no longer uses.
+
+        Separate from :data:`memory_system.storage._DROPPED_TABLES` because a
+        ``vec0`` virtual table cannot be dropped through a plain connection:
+        SQLite has to load the module to resolve the vtab, and without it the
+        ``DROP`` fails with "no such module: vec0". The extension is loaded by
+        the time this runs, so the drop actually takes effect.
+        """
+        for name in RETIRED_VEC_TABLES:
+            try:
+                self.conn.execute(f"DROP TABLE IF EXISTS {name}")
+            except sqlite3.Error:  # pragma: no cover - locked/read-only file
+                pass
+
     def _init_fallback(self) -> None:
         self.conn.execute(
             f"CREATE TABLE IF NOT EXISTS {_KIND_FALLBACK_TABLE} ("
@@ -103,16 +119,22 @@ class VectorIndex:
         )
         self.backend = "exact"
 
-    def _ensure_dim_matches(self) -> None:
+    def _ensure_dim_matches(self, *, force: bool = False) -> None:
         row = self.conn.execute("SELECT value FROM meta WHERE key='embedding_dim'").fetchone()
         if row is None:
             self.conn.execute(
                 "INSERT INTO meta(key, value) VALUES ('embedding_dim', ?)", (str(self.dim),)
             )
         elif int(row[0]) != self.dim:
-            raise RuntimeError(
-                f"embedding dimension changed ({row[0]} -> {self.dim}); "
-                "re-embedding requires a new database or an explicit migration"
+            if not force:
+                raise RuntimeError(
+                    f"embedding dimension changed ({row[0]} -> {self.dim}); "
+                    "re-embedding requires a new database or an explicit migration"
+                )
+            # A deliberate rebuild (``reset``): the tables were just recreated at
+            # the new width, so the bookkeeping row has to follow.
+            self.conn.execute(
+                "UPDATE meta SET value = ? WHERE key = 'embedding_dim'", (str(self.dim),)
             )
 
     # ── writes ──────────────────────────────────────────────────────────
@@ -144,6 +166,32 @@ class VectorIndex:
     def bulk_upsert(self, kind: str, items: Iterable[tuple[int, Sequence[float]]]) -> None:
         for rowid, vec in items:
             self.upsert(kind, rowid, vec)
+
+    def reset(self, *, dim: int) -> None:
+        """Drop every vector and recreate the tables at a new width.
+
+        Called by ``MemorySystem.change_embedding`` when the new provider's
+        dimension differs. A vec0 table is fixed-width on disk, so widening or
+        narrowing it means rebuilding it; the caller is responsible for
+        re-embedding the source text afterwards, which is why this returns
+        nothing but leaves the index empty and consistent.
+        """
+        if self.backend == "sqlite-vec":
+            for name in VEC_TABLES.values():
+                try:
+                    self.conn.execute(f"DROP TABLE IF EXISTS {name}")
+                except sqlite3.Error:
+                    pass
+            self.dim = int(dim)
+            self._ensure_dim_matches(force=True)
+            for name in VEC_TABLES.values():
+                self.conn.execute(
+                    f"CREATE VIRTUAL TABLE IF NOT EXISTS {name} USING vec0(embedding float[{self.dim}])"
+                )
+            return
+        self.conn.execute(f"DELETE FROM {_KIND_FALLBACK_TABLE}")
+        self.dim = int(dim)
+        self._ensure_dim_matches(force=True)
 
     # ── reads ───────────────────────────────────────────────────────────
     def knn(
