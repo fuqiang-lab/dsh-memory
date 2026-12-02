@@ -197,7 +197,7 @@ def test_excerpt_keeps_only_day_headings_and_work_lines(tmp_path: Path):
     assert result["truncated"] is False
 
 
-def test_excerpt_joins_newest_first_and_truncates_on_an_entry_boundary(tmp_path: Path):
+def test_excerpt_keeps_the_newest_day_and_its_entries_whole(tmp_path: Path):
     older = generated_memory_text(
         "2026-11-06",
         updated="2026-11-06 18:00:00",
@@ -215,27 +215,29 @@ def test_excerpt_joins_newest_first_and_truncates_on_an_entry_boundary(tmp_path:
     assert full["excerpt"].index("## 2026-11-07") < full["excerpt"].index("## 2026-11-06")
     assert full["excerpt"].endswith("昨天的记录")
 
-    # A ceiling that fits only the newer day drops the older day whole: no
-    # dangling heading and no line cut mid-token.
+    # A ceiling that fits only the newer day keeps that day and drops the older
+    # one whole: no dangling heading and no line cut mid-token. The newest day is
+    # reserved its line before the older days are served, so a small budget
+    # never returns yesterday's work while today's is missing.
     one_day = "## 2026-11-07\n- `09:30` （fix）今天的记录"
     kept = read_project_memory(tmp_path, max_chars=len(one_day) + 5)
     assert kept["truncated"] is True
     assert kept["excerpt"] == one_day
     assert "2026-11-06" not in kept["excerpt"]
 
-    # Below one day's size the heading still dates the block; the `truncated`
-    # flag is what tells the host there is more.
-    first_line = "## 2026-11-07"
-    whole = read_project_memory(tmp_path, max_chars=len(first_line))
+    # Below one day's size nothing is worth returning: the heading alone would
+    # date a day whose entries are all gone, and the older day is not a
+    # substitute for the newest. ``truncated`` is what says there is more.
+    whole = read_project_memory(tmp_path, max_chars=len("## 2026-11-07"))
     assert whole["truncated"] is True
-    assert whole["excerpt"] == first_line
+    assert whole["excerpt"] == ""
 
     empty = read_project_memory(tmp_path, max_chars=0)
     assert empty["excerpt"] == ""
     assert empty["truncated"] is True
 
 
-def test_excerpt_never_ends_on_a_day_heading_with_no_entries(tmp_path: Path):
+def test_excerpt_never_names_a_day_whose_entries_were_all_cut(tmp_path: Path):
     """A heading whose entries were all cut away would read as an empty day."""
     newer = generated_memory_text("2026-11-07", entries=["- `09:30` （fix）今天的记录"])
     older = generated_memory_text("2026-11-06", entries=["- `18:00` （note）昨天的记录"])
@@ -275,8 +277,99 @@ def test_excerpt_never_cuts_a_work_entry_in_half(tmp_path: Path):
                 assert line in entries, f"cap {cap} produced a partial entry: {line!r}"
 
 
+def test_every_day_keeps_a_line_instead_of_today_eating_the_budget(tmp_path: Path):
+    """A busy newest day must not starve every earlier day out of the excerpt.
+
+    Regression. The excerpt was packed newest-first until the budget ran out, so
+    a project whose newest record held enough entries spent the whole 1200
+    characters on that one day: a real project with 24240 chars over 9 days
+    produced an 1067-char excerpt naming only 2026-12-02. Sessions then opened
+    with today's full brief and no idea what happened last week, which is the
+    question the block exists to answer.
+    """
+    busy = [f"- `{i:02d}:00` （fix）今天的第 {i} 项改动与验证" for i in range(1, 13)]
+    write_memory_file(tmp_path, generated_memory_text("2026-11-07", entries=busy), "2026-11-07")
+    older_days = ["2026-11-06", "2026-11-05", "2026-11-04", "2026-11-03"]
+    for day in older_days:
+        write_memory_file(
+            tmp_path,
+            generated_memory_text(day, updated=f"{day} 18:00:00", entries=[f"- `18:00` （note）{day} 的记录"]),
+            day,
+        )
+
+    result = read_project_memory(tmp_path, max_chars=420)
+
+    assert len(result["excerpt"]) <= 420
+    assert result["truncated"] is True
+    # The newest day leads and is not starved by the older ones.
+    assert result["excerpt"].startswith("## 2026-11-07")
+    headings = [line for line in result["excerpt"].splitlines() if line.startswith("## ")]
+    assert len(headings) == 5, f"only these days survived: {headings}"
+    for day in older_days:
+        assert f"## {day}" in result["excerpt"], f"{day} was packed out"
+    # Every surviving line is whole, and no heading is left without an entry.
+    entries = [line for line in result["excerpt"].splitlines() if line.startswith("- ")]
+    for entry in entries:
+        assert entry in busy or entry in [
+            f"- `18:00` （note）{day} 的记录" for day in older_days
+        ], f"a partial entry survived: {entry!r}"
+    for block in result["excerpt"].split("\n\n"):
+        lines = block.splitlines()
+        assert lines[0].startswith("## ")
+        assert len(lines) > 1, f"heading {lines[0]} has no entry under it"
+
+
+def test_lessons_excerpt_does_not_let_the_newest_day_evict_the_older_ones(tmp_path: Path):
+    """The lessons file has the same budget bug the day records had.
+
+    Keeping lessons in their own file was meant to stop an older lesson ageing
+    out with its day; packing the excerpt newest-first reintroduced the very
+    failure at the excerpt stage.
+    """
+    groups = [
+        ("2026-11-22", [f"- `{i:02d}:00` 最新一天的教训第 {i} 条：先读代码再断言" for i in range(1, 9)]),
+        ("2026-11-07", ["- `09:10` 更早的一条教训：派生文件按写入者标记判定归属"]),
+        ("2026-10-30", ["- `20:00` 更早的一条教训：空派生会删文件，要用 known 守卫"]),
+    ]
+    write_lessons(tmp_path, generated_lessons_text(groups))
+
+    result = read_lessons(tmp_path, max_chars=300)
+
+    assert result["truncated"] is True
+    assert "### 2026-11-22" in result["excerpt"]
+    assert "### 2026-11-07" in result["excerpt"], "the older lesson was packed out"
+    assert "### 2026-10-30" in result["excerpt"], "the oldest lesson was packed out"
+    assert result["count"] >= 3
+
+
+def test_the_nearest_days_win_when_the_budget_cannot_cover_every_day(tmp_path: Path):
+    """One line each must go to the *newest* days first, not the oldest.
+
+    The first attempt at fair sharing swept oldest-first, so when a busy newest
+    day's lines had already spent most of the budget, the days a session opens
+    needing (yesterday, last week) were the ones dropped while 10-26..10-31 got
+    a line. Real checklist: the project's own 9-day record kept 10-26..10-30 and
+    lost 12-01/11-22/11-07.
+    """
+    days = ["2026-11-1" + str(i) for i in range(6)]
+    for position, day in enumerate(days):
+        # Older days hold short lines, the newest day long ones: the shape that
+        # makes an oldest-first sweep look "fair" while starving the recent days.
+        size = 200 if day == days[-1] else 20
+        entries = [f"- `{10 + i:02d}:00` {day} 第 {i} 条：".ljust(size, "记") for i in range(3)]
+        write_memory_file(tmp_path, generated_memory_text(day, entries=entries), day)
+
+    result = read_project_memory(tmp_path, max_chars=400)
+    headings = [line for line in result["excerpt"].splitlines() if line.startswith("## ")]
+
+    assert result["truncated"] is True
+    # The newest day always leads; when not every day fits, the recent ones stay.
+    assert headings[0] == f"## {days[-1]}"
+    assert f"## {days[-2]}" in headings
+    assert f"## {days[0]}" not in headings, f"an ancient day outlived a recent one: {headings}"
+
+
 def test_a_legacy_single_file_is_read_until_it_is_converted(tmp_path: Path):
-    """A read-only checkout written by the previous layout keeps its context."""
     legacy = single_file_memory_path(tmp_path)
     legacy.parent.mkdir(parents=True, exist_ok=True)
     legacy.write_text(generated_memory_text("2026-11-01"), encoding="utf-8")

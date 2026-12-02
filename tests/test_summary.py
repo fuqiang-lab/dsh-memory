@@ -32,11 +32,15 @@ from memory_system.summary import (
     LENGTH_MAX,
     LENGTH_MIN,
     LENGTH_PRESETS,
+    LESSON_LINE_MAX_CHARS,
     META_UPDATED,
+    WORK_LINE_MAX_CHARS,
     DigestService,
     Materials,
     MemoryNotepad,
     _digest_label,
+    _truncate_line,
+    _work_line,
     coerce_length,
     collect_materials,
     export_markdown,
@@ -1425,3 +1429,63 @@ def test_resolve_project_prefers_git_remote(tmp_path: Path):
     # No remote: the path is the identity (slugified, last 64 chars).
     assert "plain" in resolve_project_id(str(other))
     assert any(ch.isalpha() for ch in resolve_project_id(str(other)))
+
+# ── how much of a record reaches the derived files ──────────────────────
+
+
+def test_a_lesson_line_keeps_its_reasoning():
+    """A postmortem is the record whose value is its reasoning, not its headline.
+
+    Regression. Every derived line was cut at 500 characters, so lessons landed
+    in ``LESSONS.md`` and the day file ending ``…最容易跟着函数`` -- the half that
+    says what to do next was gone, and nothing marked it as missing. A lesson
+    routinely needs 700-1200 characters to carry 做错了什么 + 为什么 + 下次怎么做.
+    """
+    body = "证据森林的裁剪用 continue 放行已开链导致突破上限，" + "后续说明与下次怎么做。" * 120
+    episode = {
+        "created_at": "2026-12-02T13:51:00+00:00",
+        "event_type": "postmortem",
+        "outcome": "success",
+        "summary": body,
+    }
+
+    line = _work_line(episode)
+
+    # The cut marker is explicit about what was dropped, and the cap is honoured.
+    assert "[:+%d 字]" % (len(body) - body.rindex("后续说明") - 4) in line or "[:+1" in line
+    assert len(body) >= 1200
+    assert line.endswith("]") or len(line) < LESSON_LINE_MAX_CHARS + 40
+    payload = line.split("）", 1)[1].lstrip()
+    assert len(payload) <= LESSON_LINE_MAX_CHARS
+
+
+def test_a_lesson_gets_more_room_than_a_work_note():
+    body = "长" * 1500
+    lesson = {"created_at": "2026-12-02T13:51:00+00:00", "event_type": "postmortem", "summary": body}
+    note = {"created_at": "2026-12-02T13:51:00+00:00", "event_type": "fix", "summary": body}
+
+    lesson_payload = _work_line(lesson).split("）", 1)[1].lstrip()
+    note_payload = _work_line(note).split("）", 1)[1].lstrip()
+
+    assert len(lesson_payload) <= LESSON_LINE_MAX_CHARS
+    assert len(note_payload) <= WORK_LINE_MAX_CHARS
+    assert len(lesson_payload) > len(note_payload)
+    assert LESSON_LINE_MAX_CHARS > 500
+
+
+def test_a_truncated_line_says_how_much_it_dropped():
+    text = "字" * 2000
+
+    cut = _truncate_line(text, 100)
+
+    assert len(cut) <= 100
+    assert cut.endswith("]")
+    # The marker must state the true number of characters dropped, so a reader
+    # knows the record continues rather than reading a sentence that trails off.
+    marker = cut[cut.index("…"):]
+    kept = cut[: cut.index("…")]
+    omitted = int(marker.split("+")[1].split(" ")[0])
+    assert omitted == len(text) - len(kept)
+    # Short text is returned untouched: no marker, no truncation.
+    assert _truncate_line("短", 100) == "短"
+    assert "…" not in _truncate_line("x" * 100, 100)

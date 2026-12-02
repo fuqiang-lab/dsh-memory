@@ -405,12 +405,50 @@ def _digest_label(name: str) -> str:
     return f"{label[:DIGEST_LABEL_HEAD_CHARS]}…{label[-keep:]}"
 
 
+#: A lesson is the record whose value is in its reasoning, not its headline:
+#: ``做错了什么 + 为什么 + 下次怎么做`` is routinely 700-1200 characters, and
+#: cutting it at the work-line cap left records ending ``…最容易跟着函数`` with
+#: the instruction -- the only actionable half -- gone. Lessons therefore get a
+#: much larger cap, and the unpromoted work line is not asked to carry it.
+LESSON_LINE_MAX_CHARS = 1_200
+#: A day record is a summary, so its line is deliberately short; 500 was still
+#: clipping multi-clause records mid-sentence. The day file is the one place the
+#: work record exists verbatim, so the cap is raised and the cut is reported in
+#: place (see ``_truncate_line``) rather than left looking like the whole text.
+WORK_LINE_MAX_CHARS = 900
+
+
+def _truncate_line(text: str | None, limit: int) -> str:
+    """One line, cut at ``limit`` characters with an explicit ``[:+N 字]`` mark.
+
+    A bare ``…`` reads as "the author trailed off"; the marker says how much was
+    cut, so a reader knows the record continues and roughly by how much. The
+    ``limit`` itself is still enforced -- the marker is part of the budget.
+    """
+    collapsed = " ".join((text or "").split())
+    if len(collapsed) <= limit:
+        return collapsed
+    # Room for the marker is taken out of the text, not added past the cap.
+    budget = limit
+    for _ in range(4):  # shrink-and-recheck; the marker width changes with N
+        omitted = len(collapsed) - budget
+        marker = f"…[:+{omitted} 字]"
+        if budget + len(marker) <= limit:
+            return collapsed[:budget] + marker
+        budget -= len(marker) - (limit - len(collapsed))
+        budget = max(1, limit - len(marker))
+    marker = f"…[:+{len(collapsed) - max(1, limit - 16)} 字]"
+    return collapsed[: max(1, limit - len(marker))] + marker
+
+
 def _work_line(episode: dict[str, Any]) -> str:
     stamp = episode["created_at"][:16].replace("T", " ")
     kind = episode.get("event_type") or "work"
     outcome = episode.get("outcome")
     suffix = f" · 结果：{_one_line(outcome, 80)}" if outcome else ""
-    return f"- [{stamp}]（{kind}{suffix}）{_one_line(episode['summary'], 500)}"
+    # A lesson keeps its reasoning; a work note stays a summary line.
+    cap = LESSON_LINE_MAX_CHARS if kind == "postmortem" else WORK_LINE_MAX_CHARS
+    return f"- [{stamp}]（{kind}{suffix}）{_truncate_line(episode['summary'], cap)}"
 
 
 def _one_line(text: str | None, limit: int) -> str:
@@ -1078,7 +1116,7 @@ def _project_lessons(memory: MemorySystem, project: Any) -> str:
             index[day] = len(groups)
             groups.append((day, []))
         groups[index[day]][1].append(
-            f"- `{created[11:16]}` {_one_line(row['summary'], 500)}"
+            f"- `{created[11:16]}` {_truncate_line(row['summary'], LESSON_LINE_MAX_CHARS)}"
         )
     return render_lessons(
         project_id=project.project_id,
@@ -1139,7 +1177,10 @@ def _project_memory_days(
         if outcome:
             detail += f" · 结果：{_one_line(outcome, 80)}"
         detail += "）"
-        bucket.append(f"- `{created[11:16]}` {detail} {_one_line(row['summary'], 500)}")
+        bucket.append(
+            f"- `{created[11:16]}` {detail} "
+            f"{_truncate_line(row['summary'], WORK_LINE_MAX_CHARS)}"
+        )
     display = project.display_name or project.project_id
     days = {
         day: render_memory_day(

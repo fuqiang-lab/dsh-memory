@@ -1441,14 +1441,21 @@ export function apply(ctx, rawConfig) {
       }
       const lessons = data.lessons ?? {}
       const hasLessons = Boolean(String(lessons.excerpt ?? '').trim())
-      if (lessons.exists && hasLessons) {
-        const lines = [
-          `**本项目经验教训**（来自 \`.agents/memory/LESSONS.md\`，不分日期，共 ${Number(lessons.count) || 0} 条）`,
-          String(lessons.excerpt),
-        ]
+      if (lessons.exists && (hasLessons || lessons.truncated)) {
+        // ``count`` is what the excerpt carries, not the file: a budget too
+        // small for one lesson must not render as "this project has learned
+        // nothing". ``groups`` says how many learning days made it in.
+        const shown = Number(lessons.count) || 0
+        const groups = Number(lessons.groups) || 0
+        const heading =
+          shown > 0
+            ? `**本项目经验教训**（来自 \`.agents/memory/LESSONS.md\`，不分日期，摘录 ${shown} 条 / ${groups} 天）`
+            : '**本项目经验教训**（来自 `.agents/memory/LESSONS.md`，本次未展开）'
+        const lines = [heading]
+        if (hasLessons) lines.push(String(lessons.excerpt))
         lines.push(
           lessons.truncated
-            ? '- 更早的教训见 `.agents/memory/LESSONS.md` 全文'
+            ? '- 摘录按天均分，更早的教训见 `.agents/memory/LESSONS.md` 全文'
             : '- 完整教训见 `.agents/memory/LESSONS.md`',
         )
         blocks.push(lines.join('\n'))
@@ -1458,7 +1465,7 @@ export function apply(ctx, rawConfig) {
       // work) is not worth a resident heading plus "read the files" line every
       // turn; the excerpt is what earns the block its tokens.
       const hasExcerpt = Boolean(String(memory.excerpt ?? '').trim())
-      if (memory.exists && hasExcerpt) {
+      if (memory.exists && (hasExcerpt || memory.truncated)) {
         // A read-only checkout can still be on the previous single-file layout:
         // say where the text came from instead of claiming day files that were
         // never written. The next successful write converts it.
@@ -1466,15 +1473,23 @@ export function apply(ctx, rawConfig) {
         const source = legacyLayout
           ? '`.agents/memory/MEMORY.md`（旧单文件布局）'
           : '`.agents/memory/` 下的按日期文件'
+        // The excerpt shares its budget across days, so several days are
+        // present with a line each rather than one day in full. Saying so stops
+        // a reader from taking a one-line day as "that was all that happened".
+        const daysShown = hasExcerpt
+          ? String(memory.excerpt).split('\n').filter((line) => line.startsWith('## ')).length
+          : 0
         const lines = [
-          `**本项目工作记录**（来自 ${source}，更新于 ${memory.updated || '未知时间'}）`,
+          `**本项目工作记录**（来自 ${source}，更新于 ${memory.updated || '未知时间'}${
+            daysShown > 0 ? `，摘录 ${daysShown} 天` : ''
+          }）`,
         ]
-        if (memory.excerpt) lines.push(String(memory.excerpt))
+        if (hasExcerpt) lines.push(String(memory.excerpt))
         lines.push(
           memory.truncated
             ? legacyLayout
-              ? '- 更早的内容读 `.agents/memory/MEMORY.md`，或用 `memory_search`（state 可查 dormant/archived）'
-              : '- 更早的内容在 `.agents/memory/` 的按日期文件里（`.agents/memory/<YYYY-MM-DD>.md`），或用 `memory_search`（state 可查 dormant/archived）'
+              ? '- 摘录按天均分，更早的内容读 `.agents/memory/MEMORY.md`，或用 `memory_search`（state 可查 dormant/archived）'
+              : '- 摘录按天均分，更早的内容在 `.agents/memory/` 的按日期文件里（`.agents/memory/<YYYY-MM-DD>.md`），或用 `memory_search`（state 可查 dormant/archived）'
             : legacyLayout
               ? '- 完整记录见 `.agents/memory/MEMORY.md`'
               : '- 完整记录见 `.agents/memory/`（一天一个文件）',

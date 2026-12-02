@@ -303,6 +303,182 @@ def _generated_memory_files(project_root: Path | str) -> list[tuple[str, Path, s
     return found
 
 
+def _cap_day_blocks(
+    days: Sequence[tuple[str, str]], max_chars: int
+) -> tuple[str, bool]:
+    """Share ``max_chars`` between dated blocks so no block can eat the budget.
+
+    Two passes over the blocks (given newest first):
+
+    1. *One line each, oldest first.* A single line per block -- cheapest entry
+       first -- is taken out of the remaining budget for every block in still-
+       unstarved order. This is the floor: a long-lived project sees at least
+       one line from every day it has records on, instead of a full brief of the
+       newest day and silence before it.
+    2. *Spend what is left, newest first.* Whatever the floor did not use goes
+       to the newest blocks in their own order, so today's detail survives once
+       every older day has had its one line.
+
+    Newest-first prefix packing -- the previous behaviour -- spent the whole
+    budget on the newest block whenever it had enough entries (a real project:
+    24240 chars over 9 days, an 1067-char excerpt holding only that one day), so
+    "what did we do last week" was unanswerable from the prompt. The same
+    packing starved ``LESSONS.md`` of the older lessons, the very failure the
+    separate lessons file exists to prevent. A first attempt at this fix shared
+    evenly but ran *oldest* first with ``remaining // left``, which handed the
+    oldest day the largest share -- the mirror-image bug, caught on the real
+    project where only 10-26..10-30 survived.
+
+    A block appears only when at least one of its entries fits under its
+    heading: a heading with nothing beneath it names a day that looks empty,
+    which is worse than not naming it (``truncated`` carries the omission).
+
+    ``truncated`` is set whenever a block was cut short, whether by the floor or
+    by the total budget, so the caller can say "there is more" without reading
+    the files again.
+    """
+    if max_chars <= 0:
+        return "", bool(days)
+    if not days:
+        return "", False
+
+    blocks: list[tuple[str, str, list[str]]] = []
+    for day, body in days:
+        lines = [line for line in body.split("\n") if line.strip()]
+        if not lines:
+            continue
+        if not lines[0].startswith("## ") and not lines[0].startswith("### "):
+            lines.insert(0, f"## {day}")
+        blocks.append((day, lines[0], lines[1:]))
+    if not blocks:
+        return "", False
+    # The caller may hand blocks over newest-first (the day reader) or in file
+    # order (the lessons reader); normalise the top-of-budget preference.
+    blocks.sort(key=lambda block: block[0], reverse=True)
+
+    full = "\n\n".join("\n".join([head, *entries]) for _day, head, entries in blocks)
+    if len(full) <= max_chars:
+        return full, False
+
+    # Pass 1: one line per block, cheapest first within the block.
+    #
+    # The *newest* blocks are served first, oldest last, because "one line each"
+    # in the other direction lets a busy newest day's big lines run the budget
+    # down to where "one line each" no longer means equal service: the nearest
+    # days -- the ones a session opens needing -- were the ones missing while
+    # 10-26..10-30 got a line. Old blocks are still served from whatever is
+    # left, so the floor guarantee ends where the budget really ends.
+    taken: list[list[str]] = [[] for _ in blocks]
+    remaining = max_chars
+    budget_spent = False
+
+    def floor_line(index: int) -> bool:
+        """Take the cheapest entry of block ``index`` under its heading."""
+        nonlocal remaining
+        _day, head, entries = blocks[index]
+        if not entries:
+            return False
+        cheapest = min(entries, key=len)
+        cost = len(head) + 1 + len(cheapest) + 2
+        if cost > remaining:
+            return False
+        taken[index] = [cheapest]
+        remaining -= cost
+        return True
+
+    for index in range(len(blocks)):
+        # A block that cannot take even one line from what is left was cut by
+        # the budget, which the caller must be able to tell from "no records".
+        if not floor_line(index):
+            budget_spent = True
+    if not taken[0]:
+        # Not even one line of the newest block fits: return nothing rather than
+        # something older, so a tiny budget degrades to "read the files" -- and
+        # say so, since the omission is the caller's only signal that this was a
+        # budget cut rather than an empty record.
+        return "", True
+
+    # Pass 2: give the rest to the newest blocks, keeping original line order.
+    for index in range(len(blocks)):
+        _day, head, entries = blocks[index]
+        if not taken[index]:
+            continue
+        already = taken[index][0]
+        rest = [entry for entry in entries if entry != already]
+        grew = False
+        for entry in rest:
+            cost = len(entry) + 1
+            if cost > remaining:
+                budget_spent = True
+                break
+            taken[index].append(entry)
+            remaining -= cost
+            grew = True
+        if grew:
+            # Keep the file's own order rather than "cheapest, then the rest".
+            order = {entry: position for position, entry in enumerate(entries)}
+            taken[index] = sorted(taken[index], key=lambda item: order[item])
+        elif len(taken[index]) < len(entries):
+            budget_spent = True
+
+    kept: list[str] = []
+    for index, (_day, head, entries) in enumerate(blocks):
+        if not taken[index]:
+            continue
+        if len(taken[index]) < len(entries):
+            budget_spent = True
+        kept.append("\n".join([head, *taken[index]]))
+    truncated = budget_spent or len(kept) < len(blocks)
+    return "\n\n".join(kept), truncated
+
+
+def _day_blocks(days: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
+    """``(day, block)`` pairs, each block being its ``## day`` heading plus lines.
+
+    Cleaned text for one day is ``## 2026-12-02`` followed by ``- ...`` lines.
+    Grouping here (rather than re-parsing further down) is what lets the cap be
+    computed per day: the budget question is "how much may each day have", not
+    "how many characters fit before the first cut".
+    """
+    blocks: list[tuple[str, str]] = []
+    for day, text in days:
+        lines = [line for line in text.splitlines() if line.strip()]
+        if not lines:
+            continue
+        # The first line is expected to be the day heading; keep the file's own
+        # heading when a day record somehow lacks one, so the block stays dated.
+        if not lines[0].startswith("## "):
+            lines.insert(0, f"## {day}")
+        blocks.append((day, "\n".join(lines)))
+    return blocks
+
+
+def _lesson_blocks(text: str) -> list[tuple[str, str]]:
+    """Split the cleaned lessons text into ``(heading, block)`` pairs.
+
+    The lessons file is grouped by the day a lesson was learned on, the same
+    shape a day record has, so the same fair-share cap applies. An entry that
+    appears before any ``###`` heading is kept under its own ''-headed block so
+    a malformed file degrades to "lessons with no date" instead of losing them.
+    """
+    blocks: list[tuple[str, str]] = []
+    current_heading: str | None = None
+    current: list[str] = []
+    for line in text.splitlines():
+        if line.strip().startswith("### "):
+            if current_heading is not None and any(
+                item.startswith("- ") for item in current
+            ):
+                blocks.append((current_heading, current_heading + "\n" + "\n".join(current)))
+            current_heading = line.strip()
+            current = []
+        elif line.strip():
+            current.append(line.strip())
+    if current_heading is not None and any(item.startswith("- ") for item in current):
+        blocks.append((current_heading, current_heading + "\n" + "\n".join(current)))
+    return blocks
+
+
 def list_memory_files(project_root: Path | str) -> list[Path]:
     """The generated day files, newest date first (unreadable ones skipped)."""
     return [path for _day, path, _text in _generated_memory_files(project_root)]
@@ -336,7 +512,7 @@ def read_project_memory(project_root: Path | str, *, max_chars: int = 1200) -> d
 
     files = _generated_memory_files(project_root)
     if files:
-        chunks: list[str] = []
+        days: list[tuple[str, str]] = []
         for day, path, text in files:
             result["files"].append(str(path))
             result["days"].append(day)
@@ -347,12 +523,16 @@ def read_project_memory(project_root: Path | str, *, max_chars: int = 1200) -> d
                     result["updated"] = stamp.group(1)
             cleaned = _clean_memory_text(text)
             if cleaned:
-                chunks.append(cleaned)
+                days.append((day, cleaned))
         result["exists"] = True
         result["path"] = str(files[0][1])
-        excerpt, truncated = _cap_lines("\n".join(chunks), int(max_chars))
+        # Budget per day, not per prefix: see ``_cap_day_blocks``. Packing the
+        # whole excerpt newest-first spent it all on today.
+        excerpt, truncated = _cap_day_blocks(
+            _day_blocks(days), int(max_chars)
+        )
         result["excerpt"] = excerpt
-        result["truncated"] = truncated
+        result["truncated"] = truncated or len(days) > excerpt.count("## ")
         return result
 
     # The previous single-file layout. Read-only checkouts keep working until
@@ -406,18 +586,22 @@ def read_lessons(project_root: Path | str, *, max_chars: int = 1600) -> dict[str
         return result
     if not text.lstrip().startswith(PROJECT_SUMMARY_MARKER):
         return result
-    excerpt, truncated = _cap_lines(
-        _clean_memory_text(text, keep_headings=True), int(max_chars), headings=("### ",)
+    excerpt, truncated = _cap_day_blocks(
+        _lesson_blocks(_clean_memory_text(text, keep_headings=True)), int(max_chars)
     )
-    if not excerpt:
-        return result
     stamp = _UPDATED.search(text)
+    # ``exists`` describes the *file*, not the excerpt: a budget too small to
+    # fit one lesson still means the file is there and something was left out.
+    # Reporting "no lessons file" for that would tell a reader the project has
+    # learned nothing, which is the opposite of what happened.
     result.update(
         {
             "exists": True,
             "chars": len(text),
-            # Only the lesson lines count: the grouped headings date them.
+            # Only the lesson lines count: the grouped headings date them, and
+            # the count is of what the excerpt actually carries.
             "count": sum(1 for line in excerpt.splitlines() if line.startswith("- ")),
+            "groups": sum(1 for line in excerpt.splitlines() if line.startswith("### ")),
             "updated": stamp.group(1) if stamp else None,
             "excerpt": excerpt,
             "truncated": truncated,
